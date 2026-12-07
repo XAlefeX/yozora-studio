@@ -1,0 +1,20 @@
+name: Feature Request / Sugestão de Melhoria
+description: Suggest a new feature, source, or improvement / Sugira uma nova função ou melhoria
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What would you like to see added or improved? / O que você gostaria de adicionar ou melhorar?
+      placeholder: "Describe the feature or workflow you want..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Why would this help? / Por que isso ajudaria?
+      placeholder: "Explain how you would use it in day-to-day watching or reading."
+    validations:
+      required: false

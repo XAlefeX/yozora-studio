@@ -1,0 +1,60 @@
+name: Bug Report / Relatar Bug
+description: Report a bug or unexpected behavior in Yozora Studio / Relate um bug ou problema encontrado
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing Yozora! Please fill in the details below so we can reproduce and fix the issue quickly.
+        Obrigado por testar o Yozora! Preencha os detalhes abaixo para podermos reproduzir e corrigir rapidamente.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area / Área afetada
+      options:
+        - Anime Catalog / Catálogo de Animes
+        - Movies & TV / Filmes & Séries
+        - Manga Reader & Sources / Leitor de Mangás e Fontes
+        - AI Speech-Bubble Translator (OCR) / Tradutor IA de Balões
+        - Library, Lists & Mihon Backup / Biblioteca, Listas e Backup Mihon
+        - Cloud Sync (Google Drive, OneDrive, etc.) / Sincronia Nuvem
+        - Downloads (Torrent P2P / CBZ) / Aba Downloads
+        - Settings, Light/Dark Theme, Wallpapers & Sound / Configurações e Temas
+        - Mobile Sync (LAN API) / Sincronia Celular
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: App Version & Windows Version / Versão do App e Windows
+      placeholder: "Ex: v2.0.0-beta.1 on Windows 11 24H2"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / O que aconteceu?
+      placeholder: "Describe the bug clearly... / Descreva o problema claramente..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce / Passos para reproduzir
+      placeholder: |
+        1. Open tab '...'
+        2. Click on '...'
+        3. See error / visual glitch
+    validations:
+      required: true
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or Error Messages / Prints ou mensagens de erro
+      description: "Drag and drop screenshots here. Never include OAuth Client Secrets or personal tokens."

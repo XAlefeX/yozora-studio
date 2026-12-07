@@ -1,0 +1,41 @@
+# Dependencies & Build Artifacts
+node_modules/
+dist/
+release/
+src-tauri/target/
+src-tauri/gen/
+*.exe
+*.msi
+*.nsis
+*.dmg
+*.AppImage
+
+# Local Environment, Secrets & Credentials
+.env
+.env.*
+*.pem
+*.key
+client_secret*.json
+credentials*.json
+oauth*.json
+
+# User Backups, Caches & Runtime Data
+*.tachibk
+*.json.gz
+*.bak
+*.log
+*.tmp
+cover_cache/
+ocr_models/
+p2p_session/
+user_library.json*
+darkmahou_catalog.json*
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+POSTS_DIVULGACAO*.md
