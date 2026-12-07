@@ -1,0 +1,840 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --bg-abyss: #060811;
+    --glass-header: rgba(9, 12, 22, 0.56);
+    --glass-surface: rgba(10, 14, 26, 0.46);
+    --glass-elevated: rgba(14, 19, 34, 0.62);
+    --glass-modal: rgba(9, 12, 22, 0.86);
+    --line-soft: rgba(255, 255, 255, 0.12);
+    --line-strong: rgba(255, 255, 255, 0.26);
+    --ink-primary: #f8f9fc;
+    --ink-secondary: #c5cbe0;
+    --ink-muted: #858ea8;
+    --sakura-crimson: #ff2e63;
+    --sakura-soft: #ff6b8b;
+    --accent-anime: #ff2e63;
+    --accent-cinema: #f59e0b;
+    --accent-manga: #10b981;
+    --accent-ui: #38bdf8;
+    --surface-stage-alpha: 0.62;
+    --surface-bar-alpha: 0.76;
+    --surface-panel-alpha: 0.78;
+    --surface-blur: 10px;
+    --gold-star: #fbbf24;
+    --jade-seed: #10b981;
+    --font-display: "Outfit", "Plus Jakarta Sans", sans-serif;
+    --font-body: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-jp: "Noto Sans JP", "Outfit", sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  html {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--bg-abyss);
+    color: var(--ink-primary);
+    overflow-x: clip;
+  }
+
+  body,
+  #root {
+    min-height: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--ink-primary);
+    font-family: var(--font-body);
+    overflow-x: clip;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-jp {
+    font-family: var(--font-jp);
+  }
+
+  code,
+  kbd,
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Frosted Cinema/Anime Glass — respects custom surface opacity, blur & Light/Dark theme */
+.yozora-bar {
+  background: rgba(9, 12, 22, var(--surface-bar-alpha, 0.76));
+  backdrop-filter: blur(var(--surface-blur, 10px));
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.yozora-stage {
+  background: rgba(10, 14, 26, var(--surface-stage-alpha, 0.62));
+  backdrop-filter: blur(var(--surface-blur, 10px));
+  border: 1px solid var(--line-soft);
+  box-shadow: 0 20px 48px -18px rgba(0, 0, 0, 0.58);
+}
+
+.yozora-panel {
+  background: rgba(14, 19, 34, var(--surface-panel-alpha, 0.78));
+  border: 1px solid var(--line-soft);
+}
+
+/* Signature Katana Chamfered Anime Buttons */
+.anime-btn-crimson,
+.anime-btn-ivory,
+.anime-btn-ghost {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  font-family: var(--font-display);
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  overflow: hidden;
+  clip-path: polygon(
+    10px 0,
+    100% 0,
+    100% calc(100% - 10px),
+    calc(100% - 10px) 100%,
+    0 100%,
+    0 10px
+  );
+  transition:
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease,
+    opacity 160ms ease;
+}
+
+.anime-btn-crimson {
+  background-color: var(--sakura-crimson);
+  color: #ffffff;
+}
+
+.anime-btn-crimson:hover:not(:disabled) {
+  background-color: #ff4473;
+}
+
+.anime-btn-ivory {
+  background-color: var(--ink-primary);
+  color: #070913;
+}
+
+.anime-btn-ivory:hover:not(:disabled) {
+  background-color: #ffffff;
+}
+
+.anime-btn-ghost {
+  background-color: rgba(15, 20, 35, 0.72);
+  color: var(--ink-primary);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+}
+
+.anime-btn-ghost:hover:not(:disabled) {
+  background-color: rgba(25, 33, 56, 0.88);
+  box-shadow: inset 0 0 0 1px rgba(255, 46, 99, 0.55);
+}
+
+/* Diagonal katana light slash on button hover */
+.anime-btn-crimson::after,
+.anime-btn-ivory::after,
+.anime-btn-ghost::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    112deg,
+    transparent 28%,
+    rgba(255, 255, 255, 0.28) 50%,
+    transparent 72%
+  );
+  transform: translateX(-125%);
+  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.anime-btn-crimson:hover::after,
+.anime-btn-ivory:hover::after,
+.anime-btn-ghost:hover::after {
+  transform: translateX(125%);
+}
+
+.anime-btn-crimson:active:not(:disabled),
+.anime-btn-ivory:active:not(:disabled),
+.anime-btn-ghost:active:not(:disabled) {
+  transform: scale(0.965);
+}
+
+.anime-btn-crimson:disabled,
+.anime-btn-ivory:disabled,
+.anime-btn-ghost:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+/* Collector's Anime Poster Card */
+.anime-poster-frame {
+  position: relative;
+  clip-path: polygon(
+    0 0,
+    calc(100% - 14px) 0,
+    100% 14px,
+    100% 100%,
+    14px 100%,
+    0 calc(100% - 14px)
+  );
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 240ms ease;
+}
+
+.group:hover .anime-poster-frame {
+  transform: translateY(-4px);
+}
+
+.anime-poster-sheen {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    125deg,
+    transparent 32%,
+    rgba(255, 255, 255, 0.18) 48%,
+    transparent 64%
+  );
+  transform: translateX(-130%);
+  transition: transform 520ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.group:hover .anime-poster-sheen {
+  transform: translateX(130%);
+}
+
+/* Angled Anime Filter Tag */
+.anime-tab-chip {
+  clip-path: polygon(
+    7px 0,
+    100% 0,
+    100% calc(100% - 7px),
+    calc(100% - 7px) 100%,
+    0 100%,
+    0 7px
+  );
+  transition:
+    transform 120ms ease,
+    background-color 150ms ease,
+    color 150ms ease;
+}
+
+.anime-tab-chip:active {
+  transform: scale(0.97);
+}
+
+/* Focus ring */
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--sakura-crimson);
+  outline-offset: 2px;
+}
+
+/* Custom subtle scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(6, 8, 17, 0.35);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 46, 99, 0.55);
+}
+
+/* Floating Sakura / Starlight Motes */
+@keyframes sakuraDrift {
+  0% {
+    transform: translate3d(0, -8vh, 0) rotate(0deg);
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.65;
+  }
+  85% {
+    opacity: 0.45;
+  }
+  100% {
+    transform: translate3d(-12vw, 108vh, 0) rotate(260deg);
+    opacity: 0;
+  }
+}
+
+.sakura-petal {
+  position: absolute;
+  top: -24px;
+  pointer-events: none;
+  border-radius: 100% 0 100% 0;
+  background: radial-gradient(circle at 30% 30%, #ffdde6 0%, #ff5c8a 100%);
+  animation-name: sakuraDrift;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+/* Cinema IMAX Amber-Gold Accents for Movies & Series */
+.cinema-btn-gold {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  font-family: var(--font-display);
+  font-weight: 700;
+  cursor: pointer;
+  user-select: none;
+  overflow: hidden;
+  border-radius: 0.75rem;
+  background: linear-gradient(135deg, var(--accent-cinema, #f59e0b) 0%, #fbbf24 100%);
+  color: #090b12;
+  transition:
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 160ms ease,
+    opacity 160ms ease;
+}
+
+.cinema-btn-gold:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.cinema-btn-gold:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.cinema-btn-gold:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.cinema-poster-frame {
+  position: relative;
+  border-radius: 0.85rem;
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 240ms ease;
+}
+
+.group:hover .cinema-poster-frame {
+  transform: translateY(-4px);
+  box-shadow: 0 18px 40px -12px rgba(245, 158, 11, 0.25);
+}
+
+@keyframes cinemaEmberFloat {
+  0% {
+    transform: translate3d(0, 102vh, 0) scale(0.7);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.55;
+  }
+  80% {
+    opacity: 0.35;
+  }
+  100% {
+    transform: translate3d(6vw, -8vh, 0) scale(1.1);
+    opacity: 0;
+  }
+}
+
+.cinema-ember {
+  position: absolute;
+  top: 0;
+  pointer-events: none;
+  border-radius: 999px;
+  background: radial-gradient(circle, #fef3c7 0%, #f59e0b 60%, transparent 100%);
+  animation-name: cinemaEmberFloat;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+/* ==========================================================================
+   LIVING ANIMATED COVERS (GPU-only transform + opacity, 60 FPS, toggleable)
+   Matched per genre / vibe so each poster breathes like animated webtoon art
+   ========================================================================== */
+
+@keyframes livingActionPulse {
+  0% {
+    transform: scale(1.04) translate3d(0%, 0%, 0);
+  }
+  50% {
+    transform: scale(1.12) translate3d(-1.6%, -1.8%, 0);
+  }
+  100% {
+    transform: scale(1.04) translate3d(0%, 0%, 0);
+  }
+}
+
+@keyframes livingDreamFloat {
+  0% {
+    transform: scale(1.05) translate3d(0%, 1.2%, 0);
+  }
+  50% {
+    transform: scale(1.1) translate3d(1.2%, -1.5%, 0);
+  }
+  100% {
+    transform: scale(1.05) translate3d(0%, 1.2%, 0);
+  }
+}
+
+@keyframes livingOminousDrift {
+  0% {
+    transform: scale(1.06) translate3d(1.5%, 0.8%, 0);
+  }
+  50% {
+    transform: scale(1.13) translate3d(-1.5%, -1.2%, 0);
+  }
+  100% {
+    transform: scale(1.06) translate3d(1.5%, 0.8%, 0);
+  }
+}
+
+@keyframes livingHorizonPan {
+  0% {
+    transform: scale(1.08) translate3d(-2%, 0%, 0);
+  }
+  50% {
+    transform: scale(1.11) translate3d(2%, -1%, 0);
+  }
+  100% {
+    transform: scale(1.08) translate3d(-2%, 0%, 0);
+  }
+}
+
+@keyframes livingAuraSweep {
+  0% {
+    opacity: 0.08;
+    transform: translate3d(-35%, -18%, 0) rotate(12deg);
+  }
+  50% {
+    opacity: 0.28;
+    transform: translate3d(25%, 10%, 0) rotate(12deg);
+  }
+  100% {
+    opacity: 0.08;
+    transform: translate3d(-35%, -18%, 0) rotate(12deg);
+  }
+}
+
+.living-cover-img {
+  will-change: transform;
+  transform-origin: center center;
+}
+
+.living-motion-action {
+  animation: livingActionPulse 9.5s ease-in-out infinite;
+}
+
+.living-motion-float {
+  animation: livingDreamFloat 11.5s ease-in-out infinite;
+}
+
+.living-motion-ominous {
+  animation: livingOminousDrift 13s ease-in-out infinite;
+}
+
+.living-motion-pan {
+  animation: livingHorizonPan 12.5s ease-in-out infinite;
+}
+
+.living-aura-overlay {
+  position: absolute;
+  inset: -25%;
+  pointer-events: none;
+  mix-blend-mode: screen;
+  will-change: transform, opacity;
+  animation: livingAuraSweep 8.5s ease-in-out infinite;
+}
+
+.group:hover .living-cover-img {
+  animation-play-state: paused;
+}
+
+/* Manga Comic Bubble Font Stack */
+.font-manga-bubble {
+  font-family: "Comic Neue", "Anime Ace", "Outfit", "Trebuchet MS", sans-serif;
+  letter-spacing: -0.01em;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .living-cover-img,
+  .living-aura-overlay {
+    animation: none !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .sakura-petal {
+    display: none !important;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .yozora-bar,
+  .yozora-stage,
+  .yozora-panel {
+    background: #0d111d;
+    backdrop-filter: none;
+  }
+}
+
+/* ==========================================================================
+   LIVE CUSTOM ACCENT COLOR BRIDGES
+   ========================================================================== */
+.bg-\[\#FF2E63\] {
+  background-color: var(--accent-anime, #ff2e63);
+}
+.text-\[\#FF2E63\] {
+  color: var(--accent-anime, #ff2e63);
+}
+.bg-\[\#F59E0B\] {
+  background-color: var(--accent-cinema, #f59e0b);
+}
+.text-\[\#F59E0B\] {
+  color: var(--accent-cinema, #f59e0b);
+}
+.bg-\[\#10B981\] {
+  background-color: var(--accent-manga, #10b981);
+}
+.text-\[\#10B981\] {
+  color: var(--accent-manga, #10b981);
+}
+.bg-\[\#38BDF8\] {
+  background-color: var(--accent-ui, #38bdf8);
+}
+.text-\[\#38BDF8\] {
+  color: var(--accent-ui, #38bdf8);
+}
+
+/* ==========================================================================
+   NATIVE FORM CONTROL COLOR-SCHEME (DARK DEFAULT + DARK SURFACES)
+   ========================================================================== */
+html:not([data-theme="light"]),
+[data-dark-surface="true"] {
+  color-scheme: dark;
+}
+
+html:not([data-theme="light"]) option,
+[data-dark-surface="true"] option {
+  background-color: #0b1020;
+  color: #f8f9fc;
+}
+
+/* ==========================================================================
+   YOZORA DAYLIGHT STUDIO (LIGHT THEME — ZERO INVISIBLE / BLACK-ON-BLACK BUGS)
+   Applies crisp porcelain-slate glass surfaces & high-contrast dark ink across
+   ALL views, controls, dropdowns, and toasts while strictly leaving photographic
+   heroes, poster frames, detail drawers, and the manga reader (`data-dark-surface`)
+   completely untouched in cinematic dark contrast!
+   ========================================================================== */
+html[data-theme="light"] {
+  --bg-abyss: #eef2f7;
+  --line-soft: rgba(15, 23, 42, 0.14);
+  --line-strong: rgba(15, 23, 42, 0.26);
+  --ink-primary: #0f172a;
+  --ink-secondary: #334155;
+  --ink-muted: #475569;
+  color-scheme: light;
+}
+
+html[data-theme="light"] body {
+  background: #eef2f7;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .yozora-bar {
+  background: rgba(255, 255, 255, var(--surface-bar-alpha, 0.90));
+  border-bottom: 1px solid rgba(15, 23, 42, 0.12);
+  box-shadow: 0 4px 20px -10px rgba(15, 23, 42, 0.16);
+}
+
+html[data-theme="light"] .yozora-stage:not([data-dark-surface="true"]) {
+  background: rgba(255, 255, 255, var(--surface-stage-alpha, 0.88));
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  box-shadow: 0 18px 40px -22px rgba(15, 23, 42, 0.20);
+}
+
+html[data-theme="light"] .yozora-panel:not([data-dark-surface="true"]) {
+  background: rgba(248, 250, 252, var(--surface-panel-alpha, 0.96));
+  border: 1px solid rgba(15, 23, 42, 0.12);
+}
+
+/* Convert EVERY dark hex surface outside dark-surface / poster containers to crisp light slate.
+   Wrapped in :where(...) (zero extra specificity) so unlayered rules cleanly beat Tailwind's
+   @layer utilities while allowing solid accent protections below to win effortlessly! */
+html[data-theme="light"]
+  :where(
+    [class*="bg-[#0"],
+    [class*="bg-[#101"],
+    [class*="bg-[#12"],
+    [class*="bg-[#14"],
+    [class*="bg-[#16"],
+    [class*="bg-[#17"],
+    [class*="bg-[#19"]
+  ):where(
+    :not(.fixed):not([data-dark-surface="true"]):not([data-dark-surface="true"] *):not(
+      .anime-poster-frame
+    ):not(.anime-poster-frame *):not(.cinema-poster-frame):not(.cinema-poster-frame *)
+  ) {
+  background-color: rgba(241, 245, 249, 0.95);
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+html[data-theme="light"]
+  :where([class*="bg-white/"]):where(
+    :not([data-dark-surface="true"]):not([data-dark-surface="true"] *):not(
+      .anime-poster-frame
+    ):not(.anime-poster-frame *):not(.cinema-poster-frame):not(.cinema-poster-frame *)
+  ) {
+  background-color: rgba(15, 23, 42, 0.06);
+}
+
+html[data-theme="light"]
+  :where([class*="hover:bg-white/"]):where(
+    :not([data-dark-surface="true"]):not([data-dark-surface="true"] *):not(
+      .anime-poster-frame
+    ):not(.anime-poster-frame *):not(.cinema-poster-frame):not(.cinema-poster-frame *)
+  ):hover {
+  background-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"]
+  :where([class*="border-white"]):where(
+    :not([data-dark-surface="true"]):not([data-dark-surface="true"] *):not(
+      .anime-poster-frame
+    ):not(.anime-poster-frame *):not(.cinema-poster-frame):not(.cinema-poster-frame *)
+  ) {
+  border-color: rgba(15, 23, 42, 0.15);
+}
+
+html[data-theme="light"]
+  :where([class*="ring-white"]):where(
+    :not([data-dark-surface="true"]):not([data-dark-surface="true"] *):not(
+      .anime-poster-frame
+    ):not(.anime-poster-frame *):not(.cinema-poster-frame):not(.cinema-poster-frame *)
+  ) {
+  --tw-ring-color: rgba(15, 23, 42, 0.18);
+}
+
+/* High-contrast light-mode ink hierarchy (zero extra specificity via :where) */
+html[data-theme="light"]
+  :where(h1, h2, h3, h4, .text-white, [class*="text-[#F8F9FC]"], [class*="text-[#F4F4F7]"], [class*="text-[#E8ECF8]"]):where(
+    :not([data-dark-surface="true"]):not([data-dark-surface="true"] *):not(
+      .anime-poster-frame
+    ):not(.anime-poster-frame *):not(.cinema-poster-frame):not(.cinema-poster-frame *)
+  ) {
+  color: #0f172a;
+}
+
+html[data-theme="light"]
+  :where([class*="text-[#E2E6F3]"], [class*="text-[#D5DCF0]"], [class*="text-[#C5CBE0]"]):where(
+    :not([data-dark-surface="true"]):not([data-dark-surface="true"] *):not(
+      .anime-poster-frame
+    ):not(.anime-poster-frame *):not(.cinema-poster-frame):not(.cinema-poster-frame *)
+  ) {
+  color: #334155;
+}
+
+html[data-theme="light"]
+  :where(
+    [class*="text-[#9DA6C2]"],
+    [class*="text-[#A1A6B8]"],
+    [class*="text-[#858EA8]"],
+    [class*="text-[#7C85A0]"],
+    [class*="text-[#6E7489]"]
+  ):where(
+    :not([data-dark-surface="true"]):not([data-dark-surface="true"] *):not(
+      .anime-poster-frame
+    ):not(.anime-poster-frame *):not(.cinema-poster-frame):not(.cinema-poster-frame *)
+  ) {
+  color: #475569;
+}
+
+html[data-theme="light"]
+  :where([class*="hover:text-white"]):where(
+    :not([data-dark-surface="true"]):not([data-dark-surface="true"] *):not(
+      .anime-poster-frame
+    ):not(.anime-poster-frame *):not(.cinema-poster-frame):not(.cinema-poster-frame *)
+  ):hover {
+  color: #0f172a;
+}
+
+/* Vibrant, readable accent text shades on white/light surfaces (never washed-out pastel!) */
+html[data-theme="light"]
+  :where([class*="text-[#6EE7B7]"], .text-emerald-200, .text-emerald-300):where(
+    :not([data-dark-surface="true"]):not([data-dark-surface="true"] *):not(
+      .anime-poster-frame
+    ):not(.anime-poster-frame *):not(.cinema-poster-frame):not(.cinema-poster-frame *)
+  ) {
+  color: #047857;
+}
+
+html[data-theme="light"]
+  :where([class*="text-[#FDE68A]"], [class*="text-[#FEF3C7]"], [class*="text-[#FBBF24]"], .text-amber-200, .text-amber-300):where(
+    :not([data-dark-surface="true"]):not([data-dark-surface="true"] *):not(
+      .anime-poster-frame
+    ):not(.anime-poster-frame *):not(.cinema-poster-frame):not(.cinema-poster-frame *)
+  ) {
+  color: #b45309;
+}
+
+html[data-theme="light"]
+  :where([class*="text-[#7DD3FC]"], [class*="text-[#BAE6FD]"], .text-sky-200, .text-sky-300):where(
+    :not([data-dark-surface="true"]):not([data-dark-surface="true"] *):not(
+      .anime-poster-frame
+    ):not(.anime-poster-frame *):not(.cinema-poster-frame):not(.cinema-poster-frame *)
+  ) {
+  color: #0369a1;
+}
+
+html[data-theme="light"]
+  :where(
+    [class*="text-[#FF6B8B]"],
+    [class*="text-[#FF8DA8]"],
+    [class*="text-[#FF9EB5]"],
+    [class*="text-[#FFD1DC]"],
+    [class*="text-[#FCA5A5]"],
+    .text-red-200,
+    .text-red-300,
+    .text-rose-200,
+    .text-rose-300
+  ):where(
+    :not([data-dark-surface="true"]):not([data-dark-surface="true"] *):not(
+      .anime-poster-frame
+    ):not(.anime-poster-frame *):not(.cinema-poster-frame):not(.cinema-poster-frame *)
+  ) {
+  color: #be123c;
+}
+
+html[data-theme="light"]
+  :where([class*="text-[#C7D2FE]"], [class*="text-[#E9D5FF]"], [class*="text-[#818CF8]"], .text-purple-200, .text-purple-300):where(
+    :not([data-dark-surface="true"]):not([data-dark-surface="true"] *):not(
+      .anime-poster-frame
+    ):not(.anime-poster-frame *):not(.cinema-poster-frame):not(.cinema-poster-frame *)
+  ) {
+  color: #5b21b6;
+}
+
+/* Form controls & native Windows WebView2 dropdown <option> items in Light Mode */
+html[data-theme="light"]
+  :where(input:not([type="color"]):not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, textarea):where(
+    :not([data-dark-surface="true"]):not([data-dark-surface="true"] *)
+  ) {
+  background-color: #ffffff;
+  border-color: rgba(15, 23, 42, 0.20);
+  color: #0f172a;
+}
+
+html[data-theme="light"]
+  :where(input, textarea):where(:not([data-dark-surface="true"]):not([data-dark-surface="true"] *))::placeholder {
+  color: #64748b;
+}
+
+html[data-theme="light"] :where(option):where(:not([data-dark-surface="true"] *)) {
+  background-color: #ffffff;
+  color: #0f172a;
+}
+
+html[data-theme="light"] :where(.anime-btn-ghost):where(:not([data-dark-surface="true"]):not([data-dark-surface="true"] *)) {
+  background-color: rgba(241, 245, 249, 0.96);
+  color: #0f172a;
+  box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.18);
+}
+
+/* Protect crisp WHITE text on solid crimson/red accent buttons & active nav pills! */
+html[data-theme="light"]
+  :is(
+    .bg-\[\#FF2E63\],
+    .bg-\[\#FF2E63\]\/90,
+    .bg-\[\#FF2E63\]\/95,
+    .bg-red-500,
+    .bg-red-600,
+    .anime-btn-crimson,
+    button:has(> .bg-\[\#FF2E63\])
+  ) {
+  color: #ffffff;
+}
+
+html[data-theme="light"]
+  :is(
+    .bg-\[\#FF2E63\],
+    .bg-\[\#FF2E63\]\/90,
+    .bg-\[\#FF2E63\]\/95,
+    .bg-red-500,
+    .bg-red-600,
+    .anime-btn-crimson,
+    button:has(> .bg-\[\#FF2E63\])
+  )
+  :is(span, svg) {
+  color: #ffffff;
+}
+
+html[data-theme="light"] :is(.hover\:bg-red-500:hover, .hover\:bg-\[\#FF2E63\]:hover) {
+  color: #ffffff;
+}
+
+/* Protect crisp dark ink on bright solid yellow/emerald/sky accent pills */
+html[data-theme="light"]
+  :is(
+    .bg-\[\#F59E0B\],
+    .bg-\[\#10B981\],
+    .bg-\[\#38BDF8\],
+    .bg-\[\#FBBF24\],
+    button:has(> .bg-\[\#F59E0B\]),
+    button:has(> .bg-\[\#10B981\]),
+    button:has(> .bg-\[\#38BDF8\])
+  ) {
+  color: #090b12;
+}
+
+html[data-theme="light"] ::-webkit-scrollbar-track {
+  background: rgba(226, 232, 240, 0.8);
+}
+
+html[data-theme="light"] ::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.28);
+}
