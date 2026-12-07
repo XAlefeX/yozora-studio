@@ -34,11 +34,13 @@ Yozora combines them into a single local-first Windows desktop executable (~21 M
 
 ### Download & Quick Start
 
-#### Option 1 — Prebuilt Executable (Windows 10 / 11 x64)
+#### Option 1 — Prebuilt Windows Release (Windows 10 / 11 x64)
 
 1. Go to the [Releases page](https://github.com/XAlefeX/yozora-studio/releases).
-2. Download the latest `Yozora-Studio-Windows-x64.exe`.
-3. Run it directly (portable, no installer required).
+2. Download **either**:
+   - `Yozora-Studio-Windows-x64-Setup.exe` — standard Windows installer (adds Start Menu shortcut & uninstaller), **or**
+   - `Yozora-Studio-Windows-x64.exe` — standalone single-file portable executable (with `WebView2LoaderStatic` embedded; no extra DLL needed).
+3. Run it directly.
    > **Windows SmartScreen note:** Because this is a community open-source build without a paid code-signing certificate, Windows Defender SmartScreen may show *"Windows protected your PC"* on first run. Click **More info → Run anyway** (or build directly from source below).
 
 #### Option 2 — Build from Source
@@ -207,11 +209,13 @@ Tudo roda localmente no seu PC, sem telemetria e sem precisar criar conta em nen
 
 ### Como Baixar e Usar
 
-#### Opção 1 — Executável Pronto (Windows 10 / 11 64-bit)
+#### Opção 1 — Instalador ou Executável Pronto (Windows 10 / 11 64-bit)
 
 1. Acesse a aba **[Releases](https://github.com/XAlefeX/yozora-studio/releases)**.
-2. Baixe o arquivo `Yozora-Studio-Windows-x64.exe`.
-3. Execute direto (não precisa instalar).
+2. Baixe uma das opções:
+   - `Yozora-Studio-Windows-x64-Setup.exe` — instalador oficial do Windows (recomendado, cria atalho no Menu Iniciar), **ou**
+   - `Yozora-Studio-Windows-x64.exe` — versão portátil em **arquivo único** (já embute o WebView2Loader estático, não precisa de nenhuma DLL separada).
+3. Execute diretamente.
    > **Aviso do Windows SmartScreen:** Como este é um projeto open-source independente sem certificado pago da Microsoft, o Windows pode exibir *"O Windows protegeu o computador"* na primeira abertura. Clique em **Mais informações → Executar assim mesmo** (ou compile direto do código-fonte abaixo).
 
 #### Opção 2 — Compilar do Código-Fonte

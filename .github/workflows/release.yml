@@ -1,0 +1,93 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing or new tag name to attach Windows builds (e.g. v2.0.0-beta.1)"
+        required: true
+        default: "v2.0.0-beta.1"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust stable (MSVC — embeds WebView2LoaderStatic)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri standalone binary + NSIS installer
+        run: npm run tauri build -- --bundles nsis
+
+      - name: Prepare standalone single-file exe, installer, and SHA256SUMS
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+
+          $standaloneSrc = "src-tauri/target/release/darkmahou-studio.exe"
+          $standaloneDst = "dist-release/Yozora-Studio-Windows-x64.exe"
+          Copy-Item -Force $standaloneSrc $standaloneDst
+
+          $installerSrc = Get-ChildItem "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $installerSrc) {
+            throw "NSIS installer not found in src-tauri/target/release/bundle/nsis"
+          }
+          $installerDst = "dist-release/Yozora-Studio-Windows-x64-Setup.exe"
+          Copy-Item -Force $installerSrc.FullName $installerDst
+
+          $lines = @(
+            "$((Get-FileHash $standaloneDst -Algorithm SHA256).Hash.ToLower())  Yozora-Studio-Windows-x64.exe",
+            "$((Get-FileHash $installerDst -Algorithm SHA256).Hash.ToLower())  Yozora-Studio-Windows-x64-Setup.exe"
+          )
+          $lines | Set-Content -Encoding ASCII "dist-release/SHA256SUMS.txt"
+
+          Get-ChildItem dist-release | Select-Object Name, Length
+          $lines
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $exists = $true
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+
+          if ($exists) {
+            gh release upload $tag `
+              "dist-release/Yozora-Studio-Windows-x64.exe" `
+              "dist-release/Yozora-Studio-Windows-x64-Setup.exe" `
+              "dist-release/SHA256SUMS.txt" `
+              --clobber
+          } else {
+            gh release create $tag `
+              "dist-release/Yozora-Studio-Windows-x64.exe" `
+              "dist-release/Yozora-Studio-Windows-x64-Setup.exe" `
+              "dist-release/SHA256SUMS.txt" `
+              --prerelease `
+              --title "Yozora Studio $tag (Public Beta)" `
+              --generate-notes
+          }
