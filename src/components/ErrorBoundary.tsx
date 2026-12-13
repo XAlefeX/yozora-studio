@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { api } from "../lib/tauri";
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -20,6 +21,7 @@ export class ErrorBoundary extends Component<
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error("Yozora UI ErrorBoundary caught:", error, info);
+    void api.logFrontendError(`${error?.message ?? error}\n${info?.componentStack ?? ""}`);
   }
 
   render() {

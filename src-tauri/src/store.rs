@@ -351,6 +351,35 @@ impl CatalogStore {
         let _ = self.persist();
     }
 
+    /// Esvazia o cache de traduções. Devolve quantos itens havia.
+    pub fn clear_translations(&mut self) -> usize {
+        let n = self.data.translations.len();
+        self.data.translations.clear();
+        let _ = self.persist();
+        n
+    }
+
+    /// Remove as regras de auto-sync que apontam para `folder_path`.
+    pub fn remove_auto_sync_rules_for_folder(&mut self, folder_path: &str) -> usize {
+        let before = self.data.auto_sync_rules.len();
+        self.data
+            .auto_sync_rules
+            .retain(|_, r| !r.folder_path.eq_ignore_ascii_case(folder_path));
+        let removed = before - self.data.auto_sync_rules.len();
+        if removed > 0 {
+            let _ = self.persist();
+        }
+        removed
+    }
+
+    pub fn remove_series_auto_sync_rule(&mut self, imdb_id: &str) -> bool {
+        let removed = self.data.series_auto_sync_rules.remove(imdb_id).is_some();
+        if removed {
+            let _ = self.persist();
+        }
+        removed
+    }
+
     pub fn list_auto_sync_rules(&self) -> Vec<AutoSyncRule> {
         let mut out: Vec<AutoSyncRule> = self.data.auto_sync_rules.values().cloned().collect();
         out.sort_by(|a, b| a.anime_title.cmp(&b.anime_title));

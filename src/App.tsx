@@ -22,6 +22,13 @@ import { PaginationBar } from "./components/PaginationBar";
 import { ScheduleView } from "./components/ScheduleView";
 import { SettingsView, type SettingsTabId } from "./components/SettingsView";
 import { ToastStack, type ToastItem } from "./components/ToastStack";
+import { PlayerView } from "./components/player/PlayerView";
+import { PackPicker } from "./components/player/PackPicker";
+import { isMultiSeason, packEpisodeLabel } from "./lib/pack";
+import { UpdateModal } from "./components/UpdateModal";
+import { FeedbackModal } from "./components/FeedbackModal";
+import type { PlayerLaunch, UpdateInfo, WatchCategory } from "./types/player";
+import { ContinueWatchingRow } from "./components/ContinueWatchingRow";
 import { TopNavBar } from "./components/TopNavBar";
 import {
   CURATED_ANIME_WALLPAPERS,
@@ -77,6 +84,7 @@ import type {
   UnifiedCatalogResponse,
   UpsertEntryInput,
   WallpaperItem,
+  P2pDownloadItem,
 } from "./types/anime";
 
 const GENRE_VALUES = [
@@ -99,6 +107,10 @@ const GENRE_VALUES = [
 ];
 
 const YEAR_OPTIONS = Array.from({ length: 33 }, (_, i) => 2027 - i);
+
+// "Continuar assistindo": arrays estáveis (o componente recarrega quando mudam).
+const CONTINUE_ANIME: WatchCategory[] = ["anime"];
+const CONTINUE_CINEMA: WatchCategory[] = ["movie", "series"];
 
 export function App() {
   const [lang, setLang] = useState<AppLanguage>("pt-BR");
@@ -193,6 +205,30 @@ export function App() {
   // Unified Anime Hub Modal
   const [previewAnime, setPreviewAnime] = useState<CatalogMediaItem | null>(null);
   const [animeHub, setAnimeHub] = useState<UnifiedAnimeHub | null>(null);
+  // Player embutido aberto (null = fechado).
+  const [playerLaunch, setPlayerLaunch] = useState<PlayerLaunch | null>(null);
+  /** Torrent da aba Downloads esperando a escolha do episódio (pacote). */
+  const [downloadPick, setDownloadPick] = useState<P2pDownloadItem | null>(null);
+  // Teste ao vivo: YOZORA_PLAYER_UI=<vídeo> abre o player pela interface. O evento
+  // só existe no build de debug (player::spike), então no release nada acontece.
+  useEffect(() => {
+    const un = api.onDevOpenPlayer(({ path, startAt }) =>
+      setPlayerLaunch({
+        source: { kind: "file", path },
+        title: "Teste do player",
+        subtitle: "Episódio 1",
+        progressKey: "dev:ui-test",
+        startAt,
+        category: "anime",
+        groupKey: "dev:ui-test",
+      }),
+    );
+    return () => void un.then((f) => f());
+  }, []);
+  // Atualização: info da versão nova (ou da recém-instalada) e qual aviso mostrar.
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateModal, setUpdateModal] = useState<"update" | "whatsNew" | null>(null);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [loadingHub, setLoadingHub] = useState(false);
   const [hubError, setHubError] = useState<string | null>(null);
   const [batchDownloading, setBatchDownloading] = useState(false);
@@ -221,7 +257,6 @@ export function App() {
     applyStudioSettingsToDom(next);
   }, []);
 
-  const seenCompletedTorrentsRef = useRef<Set<number> | null>(null);
   const seenCompletedCbzRef = useRef<Set<string> | null>(null);
   const [mangaHasNextPage, setMangaHasNextPage] = useState(false);
   const [mangaHeroItems, setMangaHeroItems] = useState<MangaMediaItem[]>([]);
@@ -599,15 +634,7 @@ export function App() {
 
     void api
       .p2pGetSnapshot()
-      .then((snap) => {
-        // Seed already-completed torrent IDs at boot so we only ring for NEW completions!
-        if (!seenCompletedTorrentsRef.current) {
-          seenCompletedTorrentsRef.current = new Set(
-            snap.items.filter((i) => i.state === "completed").map((i) => i.id),
-          );
-        }
-        setP2pSnapshot(snap);
-      })
+      .then((snap) => setP2pSnapshot(snap))
       .catch(() => {});
 
     void api
@@ -671,38 +698,55 @@ export function App() {
       })
       .then((fn) => unlisteners.push(fn));
 
+    // 1 som + 1 toast por lote de conclusões (nunca um por item).
+    const announceCompletions = (
+      titles: { pt: [string, string]; en: [string, string] },
+      lines: string[],
+    ) => {
+      if (lines.length === 0) return;
+      const notif = studioSettingsRef.current.notifications;
+      if (notif.soundEnabled) {
+        void playDownloadNotificationSound({
+          preset: notif.soundPreset,
+          customAudioPath: notif.customAudioPath,
+          volumePct: notif.volume,
+        });
+      }
+      if (notif.visualEnabled) {
+        const [one, many] = langRef.current === "pt-BR" ? titles.pt : titles.en;
+        const shown = lines.slice(0, 3).join(" · ");
+        const extra = lines.length > 3 ? ` +${lines.length - 3}` : "";
+        pushToast(
+          lines.length === 1 ? one : many.replace("{n}", String(lines.length)),
+          shown + extra,
+          "success",
+        );
+      }
+    };
+
     void api
-      .onP2pTick((snap) => {
-        setP2pSnapshot(snap);
-        const seen = seenCompletedTorrentsRef.current;
-        if (!seen) {
-          seenCompletedTorrentsRef.current = new Set(
-            snap.items.filter((i) => i.state === "completed").map((i) => i.id),
-          );
-          return;
-        }
-        for (const item of snap.items) {
-          if (item.state === "completed" && !seen.has(item.id)) {
-            seen.add(item.id);
-            const notif = studioSettingsRef.current.notifications;
-            if (notif.soundEnabled) {
-              void playDownloadNotificationSound({
-                preset: notif.soundPreset,
-                customAudioPath: notif.customAudioPath,
-                volumePct: notif.volume,
-              });
-            }
-            if (notif.visualEnabled) {
-              const isPt = langRef.current === "pt-BR";
-              pushToast(
-                isPt ? "Download concluído!" : "Download completed!",
-                `${item.animeTitle}${item.episodeLabel ? ` · ${item.episodeLabel}` : ""}`,
-                "success",
-              );
-            }
-          }
-        }
-      })
+      .onP2pTick((snap) => setP2pSnapshot(snap))
+      .then((fn) => unlisteners.push(fn));
+
+    // Hub aberto pelo núcleo recebe torrents/nota/DarkMahou/sinopse PT quando chegam.
+    void api
+      .onAnimeHubSources(({ hub }) =>
+        setAnimeHub((prev) =>
+          prev && prev.media.anilistId === hub.media.anilistId ? hub : prev,
+        ),
+      )
+      .then((fn) => unlisteners.push(fn));
+
+    void api
+      .onP2pDownloadCompleted(({ items }) =>
+        announceCompletions(
+          {
+            pt: ["Download concluído!", "{n} downloads concluídos!"],
+            en: ["Download completed!", "{n} downloads completed!"],
+          },
+          items.map((i) => `${i.animeTitle}${i.episodeLabel ? ` · ${i.episodeLabel}` : ""}`),
+        ),
+      )
       .then((fn) => unlisteners.push(fn));
 
     void api
@@ -714,27 +758,15 @@ export function App() {
             jobs.filter((j) => j.state === "completed").map((j) => j.jobId),
           );
         } else {
-          for (const j of jobs) {
-            if (j.state === "completed" && !seen.has(j.jobId)) {
-              seen.add(j.jobId);
-              const notif = studioSettingsRef.current.notifications;
-              if (notif.soundEnabled) {
-                void playDownloadNotificationSound({
-                  preset: notif.soundPreset,
-                  customAudioPath: notif.customAudioPath,
-                  volumePct: notif.volume,
-                });
-              }
-              if (notif.visualEnabled) {
-                const isPt = langRef.current === "pt-BR";
-                pushToast(
-                  isPt ? "Download CBZ concluído!" : "CBZ Download completed!",
-                  `${j.mangaTitle} (${j.completedChapters} CBZ)`,
-                  "success",
-                );
-              }
-            }
-          }
+          const fresh = jobs.filter((j) => j.state === "completed" && !seen.has(j.jobId));
+          fresh.forEach((j) => seen.add(j.jobId));
+          announceCompletions(
+            {
+              pt: ["Download CBZ concluído!", "{n} downloads CBZ concluídos!"],
+              en: ["CBZ download completed!", "{n} CBZ downloads completed!"],
+            },
+            fresh.map((j) => `${j.mangaTitle} (${j.completedChapters} CBZ)`),
+          );
         }
         if (jobs.some((j) => j.state === "completed")) {
           void api
@@ -1801,18 +1833,48 @@ export function App() {
   );
 
   // Scan all folders (Animes + Series) + run auto-sync pass
+  // NÃO não é salvo: o aviso volta a cada abertura até atualizar.
+  const checkUpdate = useCallback(
+    async (manual: boolean) => {
+      if (!isTauriRuntime()) return;
+      try {
+        const info = await api.updateCheck();
+        if (info) {
+          setUpdateInfo(info);
+          setUpdateModal("update");
+        } else if (manual) {
+          pushToast(lang === "pt-BR" ? "Você já tem a versão mais nova" : "You're up to date", undefined, "success");
+        }
+      } catch (err) {
+        if (manual) pushToast(t.errorTitle, String(err), "error");
+      }
+    },
+    [lang, pushToast, t.errorTitle],
+  );
+  const checkUpdateRef = useRef(checkUpdate);
+  checkUpdateRef.current = checkUpdate;
+  useEffect(() => {
+    void api.updateTakeNotes().then((notes) => {
+      if (notes) {
+        setUpdateInfo(notes);
+        setUpdateModal("whatsNew");
+      }
+    });
+    const first = window.setTimeout(() => void checkUpdateRef.current(false), 8_000);
+    const every = window.setInterval(() => void checkUpdateRef.current(false), 6 * 3600 * 1000);
+    const un = api.onUpdateCheckRequested(() => void checkUpdateRef.current(true));
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(every);
+      void un.then((f) => f());
+    };
+  }, []);
+
   const handleScanAndSyncAll = useCallback(async () => {
     if (!isTauriRuntime()) return;
     setScanningLibrary(true);
+    // 1) Escaneia e mostra na hora.
     try {
-      const [animeSum, seriesSum] = await Promise.all([
-        api.runLibraryAutoSync(),
-        api.runSeriesAutoSync().catch(() => ({
-          checkedSeries: 0,
-          queuedEpisodes: 0,
-          updatedSeries: [] as string[],
-        })),
-      ]);
       const [items, seriesList, offlineList] = await Promise.all([
         api.scanAnimeLibrary(),
         api.listTrackedSeriesFolders().catch(() => [] as SeriesFolderStatus[]),
@@ -1821,32 +1883,41 @@ export function App() {
       setLibraryFolders(items);
       setTrackedSeries(seriesList);
       setOfflineMangas(offlineList);
-      const totalQueued = animeSum.queuedEpisodes + seriesSum.queuedEpisodes;
-      const updatedAll = [...animeSum.updatedAnimes, ...seriesSum.updatedSeries];
-      if (totalQueued > 0) {
-        pushToast(
-          lang === "pt-BR"
-            ? `${totalQueued} episódio(s) faltante(s) enfileirado(s)`
-            : `${totalQueued} missing episode(s) queued`,
-          updatedAll.join(", "),
-          "success",
-        );
-      } else {
-        pushToast(
-          lang === "pt-BR"
-            ? "Pastas verificadas"
-            : "Folders scanned",
-          lang === "pt-BR"
-            ? `${items.length} anime(s) e ${seriesList.length} série(s) inspecionado(s).`
-            : `${items.length} anime & ${seriesList.length} series folder(s) checked.`,
-          "info",
-        );
-      }
+      pushToast(
+        lang === "pt-BR" ? "Pastas verificadas" : "Folders scanned",
+        lang === "pt-BR"
+          ? `${items.length} anime(s) e ${seriesList.length} série(s). Procurando episódios faltantes…`
+          : `${items.length} anime & ${seriesList.length} series. Looking for missing episodes…`,
+        "info",
+      );
     } catch (err) {
       pushToast(t.errorTitle, String(err), "error");
+      return;
     } finally {
       setScanningLibrary(false);
     }
+    // 2) Auto-sync em segundo plano (não segura a tela).
+    void Promise.all([
+      api.runLibraryAutoSync(),
+      api.runSeriesAutoSync().catch(() => ({
+        checkedSeries: 0,
+        queuedEpisodes: 0,
+        updatedSeries: [] as string[],
+      })),
+    ])
+      .then(([animeSum, seriesSum]) => {
+        const totalQueued = animeSum.queuedEpisodes + seriesSum.queuedEpisodes;
+        if (totalQueued > 0) {
+          pushToast(
+            lang === "pt-BR"
+              ? `${totalQueued} episódio(s) faltante(s) enfileirado(s)`
+              : `${totalQueued} missing episode(s) queued`,
+            [...animeSum.updatedAnimes, ...seriesSum.updatedSeries].join(", "),
+            "success",
+          );
+        }
+      })
+      .catch((err) => pushToast(t.errorTitle, String(err), "error"));
   }, [lang, pushToast, t.errorTitle]);
 
   const handleCompleteFolderMissing = useCallback(
@@ -2231,6 +2302,9 @@ export function App() {
           }
           onOpenWallpaperItem={handleOpenWallpaperItem}
           favoritesCount={libraryStats.totalFavorites}
+          onOpenFeedback={() => setFeedbackOpen(true)}
+          updateVersion={updateInfo && updateModal !== "whatsNew" ? updateInfo.version : null}
+          onOpenUpdate={() => setUpdateModal("update")}
           onOpenSettings={() => {
             setSettingsTab("appearance");
             setSettingsTabNonce((n) => n + 1);
@@ -2250,6 +2324,15 @@ export function App() {
                     void handleDownloadFullSeason(null, item)
                   }
                   onOpenExternal={(url) => void api.openExternalLink(url)}
+                />
+              )}
+
+              {debouncedSearch.length < 2 && (
+                <ContinueWatchingRow
+                  lang={lang}
+                  categories={CONTINUE_ANIME}
+                  onPlay={setPlayerLaunch}
+                  onLibraryEntryUpdated={() => void refreshUserLibraryState()}
                 />
               )}
 
@@ -2458,6 +2541,9 @@ export function App() {
               onHoverItem={handleHoverCinema}
               onOpenExternal={(url) => void api.openExternalLink(url)}
               livingCovers={librarySettings.livingCoversEnabled}
+              continueSlot={
+                <ContinueWatchingRow lang={lang} categories={CONTINUE_CINEMA} accent="gold" onPlay={setPlayerLaunch} />
+              }
             />
           )}
 
@@ -2621,6 +2707,8 @@ export function App() {
 
           {section === "settings" && (
             <SettingsView
+              onCheckUpdate={() => checkUpdate(true)}
+              onOpenFeedback={() => setFeedbackOpen(true)}
               lang={lang}
               onChangeLang={handleChangeLang}
               initialTab={settingsTab}
@@ -2724,6 +2812,37 @@ export function App() {
               onPause={(id) => void api.p2pPause(id)}
               onResume={(id) => void api.p2pResume(id)}
               onRemove={(id, del) => void api.p2pRemove(id, del)}
+              onClearCompleted={() => void api.p2pClearCompleted()}
+              onWatchTorrent={(item) => setDownloadPick(item)}
+              onRemoveCbzJob={(jobId) =>
+                void api.mangaCbzRemoveJob(jobId).then(setCbzJobs).catch(() => {})
+              }
+              onDeleteOfflineManga={async (folder) => {
+                try {
+                  await api.mangaDeleteOfflineFolder(folder.folderPath);
+                  setOfflineMangas((prev) => prev.filter((m) => m.folderPath !== folder.folderPath));
+                  pushToast(lang === "pt-BR" ? "Mangá movido para a Lixeira" : "Manga moved to Recycle Bin", folder.mangaTitle, "success");
+                } catch (err) {
+                  pushToast(t.errorTitle, String(err), "error");
+                }
+              }}
+              onDeleteAnimeFolder={async (folder) => {
+                try {
+                  await api.libraryDeleteAnimeFolder(folder.folderPath);
+                  setLibraryFolders((prev) => prev.filter((f) => f.folderPath !== folder.folderPath));
+                  pushToast(lang === "pt-BR" ? "Pasta movida para a Lixeira" : "Folder moved to Recycle Bin", folder.displayTitle, "success");
+                } catch (err) {
+                  pushToast(t.errorTitle, String(err), "error");
+                }
+              }}
+              onStopTrackingSeries={async (series) => {
+                try {
+                  await api.seriesStopTracking(series.imdbId);
+                  setTrackedSeries((prev) => prev.filter((s) => s.imdbId !== series.imdbId));
+                } catch (err) {
+                  pushToast(t.errorTitle, String(err), "error");
+                }
+              }}
               onOpenFolder={(p) => void api.openFolderInExplorer(p)}
             />
           )}
@@ -2770,6 +2889,7 @@ export function App() {
             exactFolder,
           )
         }
+        onWatch={setPlayerLaunch}
         onDownloadNyaaTorrent={(item, animeTitle, coverUrl, exactFolder) =>
           void handleDownloadNyaaTorrent(
             item,
@@ -2804,6 +2924,7 @@ export function App() {
       />
 
       <CinemaDetailModal
+        onWatch={setPlayerLaunch}
         lang={lang}
         open={Boolean(previewCinema)}
         previewItem={previewCinema}
@@ -2931,7 +3052,53 @@ export function App() {
         onToast={pushToast}
       />
 
-      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      {downloadPick && (
+        <PackPicker
+          lang={lang}
+          title={downloadPick.animeTitle || downloadPick.name}
+          load={() => api.streamPackListP2p(downloadPick.infoHash)}
+          sameTorrent={(src) => src.kind === "p2p" && src.infoHash === downloadPick.infoHash}
+          onPick={(ep, list) => {
+            const item = downloadPick;
+            setDownloadPick(null);
+            const single = list.length === 1;
+            setPlayerLaunch({
+              source: { kind: "p2p", torrentId: item.id, infoHash: item.infoHash, fileId: ep.fileId },
+              title: item.animeTitle,
+              subtitle: single ? (item.episodeLabel ?? item.name) : packEpisodeLabel(ep, lang === "pt-BR", isMultiSeason(list)),
+              coverUrl: item.coverUrl,
+              progressKey: single ? `torrent:${item.infoHash}` : `torrent:${item.infoHash}:file:${ep.fileId}`,
+              episode: single ? item.episodeNumber : ep.extra ? null : ep.episode,
+              // A aba Downloads é a dos animes (torrents do DarkMahou/Nyaa).
+              category: "anime",
+              groupKey: `torrent:${item.infoHash}`,
+            });
+          }}
+          onClose={() => setDownloadPick(null)}
+        />
+      )}
+      {playerLaunch && (
+        <PlayerView
+          lang={lang}
+          launch={playerLaunch}
+          onClose={() => setPlayerLaunch(null)}
+          onSwitch={setPlayerLaunch}
+          onToast={pushToast}
+        />
+      )}
+
+      <UpdateModal
+        lang={lang}
+        info={updateModal ? updateInfo : null}
+        mode={updateModal ?? "update"}
+        onClose={() => {
+          if (updateModal === "whatsNew") setUpdateInfo(null);
+          setUpdateModal(null);
+        }}
+      />
+      <FeedbackModal lang={lang} open={feedbackOpen} onClose={() => setFeedbackOpen(false)} onToast={pushToast} />
+
+      <ToastStack toasts={toasts} onDismiss={dismissToast} overVideo={!!playerLaunch} />
     </div>
   );
 }

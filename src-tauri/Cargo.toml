@@ -1,10 +1,8 @@
 [package]
 name = "darkmahou-studio"
-version = "2.0.0"
-description = "Yozora Studio — Anime, Movies & TV, and Manga desktop hub built with Rust, Tauri v2, and React"
-authors = ["XAlefeX"]
-license = "MIT"
-repository = "https://github.com/XAlefeX/yozora-studio"
+version = "2.1.0"
+description = "Yozora Anime — Catálogo sazonal e cliente P2P BitTorrent nativo em Rust"
+authors = ["Yozora Studio"]
 edition = "2024"
 
 [lib]
@@ -15,13 +13,13 @@ crate-type = ["rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 librqbit = { version = "9.1", default-features = false, features = ["default-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "deflate", "native-tls"] }
 scraper = "0.22"
 quick-xml = "0.37"
@@ -39,6 +37,16 @@ base64 = "0.22"
 sha2 = "0.10"
 rand = "0.8"
 rayon = "1.10"
+libloading = "0.9"
+anyhow = "1"
+prost = "0.13"
+trash = "5"
+tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-autostart = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile = "3"

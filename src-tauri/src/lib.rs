@@ -1,29 +1,42 @@
+mod app_settings;
 mod bypasser;
 mod catalog_api;
 mod cinema_api;
 mod cinema_torrents;
 mod cloud_sync;
 mod commands;
+mod deletions;
 mod cover_cache;
 mod episode_matcher;
+mod feedback;
 mod error;
+mod folder_scan;
+mod lens_ocr;
+mod lens_proto;
 mod library_scanner;
+mod logging;
 mod mal;
 mod manga_api;
 mod manga_cbz;
+#[cfg(test)]
+mod manga_migrate;
 mod manga_ocr;
 mod mihon_backup;
 mod mobile_sync;
 mod models;
 mod nekobt;
 mod nyaa;
+mod player;
 mod scraper;
 mod seasons;
 mod series_tracker;
 mod store;
+mod stream;
 mod subtitles;
 mod torrent_engine;
 mod translator;
+mod tray;
+mod updater;
 mod user_library;
 
 use std::path::PathBuf;
@@ -41,9 +54,18 @@ use crate::user_library::UserLibraryStore;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Depois de uma atualização: espera a versão antiga fechar (instância única).
+    updater::wait_for_previous_instance();
     tauri::Builder::default()
+        // Instância única PRIMEIRO: abrir o exe de novo só mostra a janela existente.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::show_main(app)))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .register_asynchronous_uri_scheme_protocol("yozora", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             let uri = request.uri().to_string();
@@ -156,7 +178,17 @@ pub fn run() {
             });
         })
         .setup(|app| {
+            #[cfg(all(windows, debug_assertions))]
+            player::spike::maybe_start(app.handle().clone());
+            #[cfg(all(windows, debug_assertions))]
+            player::spike::maybe_start_stream_test(app.handle().clone());
+            #[cfg(all(windows, debug_assertions))]
+            player::spike::maybe_open_ui(app.handle().clone());
             let data_dir = app.path().app_data_dir()?;
+            logging::init(data_dir.join("logs"));
+            if let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+                updater::cleanup_old_files(&exe_dir);
+            }
             manga_api::init_manga_disk_caches(&data_dir);
             let store_path = data_dir.join("darkmahou_catalog.json");
             let loaded_store = CatalogStore::load_or_create(store_path)?;
@@ -165,10 +197,14 @@ pub fn run() {
                 .default_download_dir()
                 .map(PathBuf::from)
                 .or_else(|| {
+                    let d_animes = PathBuf::from(r"D:\Animes");
+                    d_animes.exists().then_some(d_animes)
+                })
+                .or_else(|| {
                     app.path()
                         .download_dir()
                         .ok()
-                        .map(|d| d.join("Yozora"))
+                        .map(|d| d.join("Yozora Animes"))
                 })
                 .unwrap_or_else(|| data_dir.join("downloads"));
 
@@ -179,6 +215,26 @@ pub fn run() {
             let resolver = Arc::new(ShortlinkResolver::new()?);
             let torrent = Arc::new(TorrentEngine::new(data_dir.clone(), default_dl_dir)?);
             let manga_cbz = Arc::new(MangaCbzManager::new());
+            // Player embutido + streaming sem disco + configurações do Rust
+            app.manage(app_settings::AppSettingsStore::load(data_dir.join("app_settings.json")));
+            let stream_root = app
+                .path()
+                .app_local_data_dir()
+                .unwrap_or_else(|_| data_dir.clone())
+                .join("stream_tmp");
+            let stream_engine = Arc::new(stream::engine::StreamEngine::new(stream_root, Arc::clone(&torrent)));
+            stream_engine.cleanup_leftovers();
+            app.manage(stream_engine);
+            app.manage(player::manager::PlayerManager::new(data_dir.join("watch_progress.json")));
+            // Bandeja + iniciar minimizado (autostart do Windows passa --minimized).
+            if let Err(e) = tray::setup_tray(app) {
+                logging::write("ERROR", &format!("bandeja: {e}"));
+            }
+            if std::env::args().any(|a| a == "--minimized")
+                && let Some(w) = app.get_webview_window("main")
+            {
+                let _ = w.hide();
+            }
             let mobile_sync = Arc::new(MobileSyncBridge::new());
 
             // Automatic startup self-healing for saved library mangas with dead/migrated/missing covers
@@ -398,20 +454,70 @@ pub fn run() {
                 }
             });
 
-            // Background P2P live telemetry emitter + 1-at-a-time queue advancer (every 1 second)
+            // Sessão P2P ligada ~2 s após abrir: retoma downloads e lista os concluídos.
+            let warm_engine = Arc::clone(&torrent);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if let Err(e) = warm_engine.warm_start().await {
+                    eprintln!("[p2p] falha ao iniciar a sessão: {e}");
+                }
+            });
+
+            // Telemetria P2P + avanço da fila (1 s). Emite o tick só quando algo mudou
+            // (no máximo a cada 5 s com a janela oculta) e `p2p-download-completed`
+            // uma única vez por conclusão real.
             let p2p_engine = Arc::clone(&torrent);
             let p2p_handle = app.handle().clone();
+            let p2p_store = Arc::clone(&store);
             tauri::async_runtime::spawn(async move {
+                use tauri_plugin_notification::NotificationExt;
                 let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                let mut last_sig = String::new();
+                let mut last_emit = std::time::Instant::now() - Duration::from_secs(60);
+                let mut last_active = usize::MAX;
                 loop {
                     ticker.tick().await;
                     if !p2p_engine.is_initialized() {
                         continue;
                     }
-                    if let Ok(snap) = p2p_engine.snapshot().await
-                        && !snap.items.is_empty()
-                    {
+                    let Ok(snap) = p2p_engine.snapshot().await else { continue };
+                    let visible = p2p_handle
+                        .get_webview_window("main")
+                        .map(|w| w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false))
+                        .unwrap_or(true);
+                    let fired = p2p_engine.take_new_completions(&snap.items);
+                    if !fired.is_empty() {
+                        let _ = p2p_handle.emit("p2p-download-completed", serde_json::json!({ "items": &fired }));
+                        if !visible {
+                            let pt = p2p_store.lock().map(|s| s.app_language() != "en").unwrap_or(true);
+                            let title = match (fired.len(), pt) {
+                                (1, true) => "Download concluído".to_string(),
+                                (1, false) => "Download completed".to_string(),
+                                (n, true) => format!("{n} downloads concluídos"),
+                                (n, false) => format!("{n} downloads completed"),
+                            };
+                            let body = fired
+                                .iter()
+                                .map(|i| match &i.episode_label {
+                                    Some(ep) => format!("{} · {ep}", i.anime_title),
+                                    None => i.anime_title.clone(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let _ = p2p_handle.notification().builder().title(title).body(body).show();
+                        }
+                    }
+                    if snap.active_count != last_active {
+                        last_active = snap.active_count;
+                        let pt = p2p_store.lock().map(|s| s.app_language() != "en").unwrap_or(true);
+                        tray::update_status(&p2p_handle, snap.active_count, pt);
+                    }
+                    let sig = serde_json::to_string(&snap.items).unwrap_or_default();
+                    let min_gap = Duration::from_secs(if visible { 1 } else { 5 });
+                    if sig != last_sig && last_emit.elapsed() >= min_gap {
                         let _ = p2p_handle.emit("p2p-downloads-tick", &snap);
+                        last_sig = sig;
+                        last_emit = std::time::Instant::now();
                     }
                 }
             });
@@ -428,6 +534,7 @@ pub fn run() {
             });
             Ok(())
         })
+        .on_window_event(tray::on_window_event)
         .invoke_handler(tauri::generate_handler![
             commands::get_home_feed,
             commands::get_ongoing,
@@ -484,6 +591,38 @@ pub fn run() {
             commands::p2p_pause,
             commands::p2p_resume,
             commands::p2p_remove,
+            commands::p2p_clear_completed,
+            updater::update_check,
+            updater::update_install,
+            updater::update_take_notes,
+            updater::app_version,
+            feedback::feedback_diagnostics,
+            feedback::feedback_build,
+            logging::log_frontend_error,
+            logging::logs_folder_path,
+            tray::app_set_autostart,
+            app_settings::app_settings_get,
+            app_settings::app_settings_set,
+            player::manager::player_availability,
+            player::manager::player_open,
+            player::manager::player_command,
+            player::manager::player_set_layout,
+            player::manager::player_close,
+            player::manager::player_set_fullscreen,
+            player::manager::watch_progress_list,
+            player::manager::watch_history_remove,
+            player::manager::watch_continue_list,
+            player::manager::stream_pack_list,
+            player::manager::stream_pack_list_p2p,
+            player::manager::stream_status,
+            player::manager::stream_keep,
+            player::manager::player_find_episode_file,
+            deletions::manga_cbz_remove_job,
+            deletions::manga_delete_offline_folder,
+            deletions::library_delete_anime_folder,
+            deletions::series_stop_tracking,
+            deletions::delete_episode_file,
+            deletions::translation_clear_cache,
             commands::get_manga_catalog,
             commands::get_manga_schedule_updates,
             commands::get_manga_schedule_page,
@@ -530,6 +669,14 @@ pub fn run() {
             commands::cloud_sync_all_accounts,
             commands::cloud_sync_restore,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Yozora Anime");
+        .build(tauri::generate_context!())
+        .expect("error while building Yozora Anime")
+        .run(|app, event| {
+            // Sair pela bandeja (ou fechar sem bandeja) com vídeo aberto: grava a posição exata.
+            if let tauri::RunEvent::Exit = event
+                && let Some(player) = app.try_state::<player::manager::PlayerManager>()
+            {
+                player.save_now();
+            }
+        });
 }

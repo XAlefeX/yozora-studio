@@ -2,10 +2,13 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
 } from "react";
+import { fitFontSize } from "../lib/fitText";
 import {
   ArrowLeft,
   ArrowRight,
@@ -266,8 +269,11 @@ export function MangaReaderModal({
     }
   }, [open, pages, readerMode, currentPageIdx, ensurePageLoaded]);
 
+  const translatePageRef = useRef<
+    ((page: MangaChapterPage, pageIdxOverride?: number, prefetchAhead?: boolean) => Promise<void>) | null
+  >(null);
   const translatePage = useCallback(
-    async (page: MangaChapterPage, pageIdxOverride?: number) => {
+    async (page: MangaChapterPage, pageIdxOverride?: number, prefetchAhead = true) => {
       if (!manga) return;
       if (
         translations[page.imageUrl] ||
@@ -301,6 +307,15 @@ export function MangaReaderModal({
           nextImageUrl,
         });
         setTranslations((prev) => ({ ...prev, [page.imageUrl]: res }));
+        // Pré-tradução das próximas 2 páginas (uma de cada vez, sem encadear mais).
+        if (prefetchAhead && idx >= 0) {
+          void (async () => {
+            for (const k of [1, 2]) {
+              const ahead = pages[idx + k];
+              if (ahead) await translatePageRef.current?.(ahead, idx + k, false);
+            }
+          })();
+        }
       } catch (err) {
         onToast(
           pt ? "Falha no OCR / Tradutor IA" : "AI OCR / Translator error",
@@ -318,6 +333,7 @@ export function MangaReaderModal({
     },
     [manga, pages, translations, onToast, pt],
   );
+  translatePageRef.current = translatePage;
 
   // Auto-translate visible page + next page in Horizontal mode when autoTranslateScroll is ON
   useEffect(() => {
@@ -1327,50 +1343,86 @@ function SpeechBubbleOverlayBox({
     );
   }
 
-  const pxW = Math.max(bubble.width * containerWidth, 28);
-  const pxH = Math.max(bubble.height * containerHeight, 16);
-  const chars = Math.max(translated.length, 1);
-
-  const rawSize = Math.sqrt((pxW * pxH * 0.86) / (chars * 0.62));
-  const fontSize = Math.max(9.5, Math.min(20, rawSize, pxH * 0.78));
   const bg = bubble.bgHex || "#FFFFFF";
-
-  // 8-direction matching-bg text halo keeps letters razor-sharp directly over the original bubble
-  // with ZERO opaque white box!
+  const plate = Boolean(bubble.plate);
+  const [tx, ty, tw, th] = bubble.textRect ?? [bubble.x, bubble.y, bubble.width, bubble.height];
+  // Sem remendo e sem placa (remendo não deu certo): cobre com a cor do balão.
+  const solidBox = !hasLensPatch && !plate;
+  // Halo na cor do fundo deixa as letras nítidas por cima do balão.
   const textHalo = hasLensPatch
     ? `0 0 3px ${bg}, 1px 0 2px ${bg}, -1px 0 2px ${bg}, 0 1px 2px ${bg}, 0 -1px 2px ${bg}, 1px 1px 1px ${bg}, -1px -1px 1px ${bg}`
     : undefined;
 
   return (
-    <div
-      title={`EN: ${bubble.originalText}`}
-      style={{
-        left: `${bubble.x * 100}%`,
-        top: `${bubble.y * 100}%`,
-        width: `${bubble.width * 100}%`,
-        height: `${bubble.height * 100}%`,
-        backgroundColor: hasLensPatch ? "transparent" : bg,
-        borderRadius: hasLensPatch ? undefined : "40%",
-        color: bubble.textHex,
-        fontSize: `${fontSize.toFixed(1)}px`,
-        lineHeight: 1.08,
-      }}
-      className="pointer-events-auto absolute flex items-center justify-center text-center font-manga-bubble font-bold break-words"
-    >
-      {/* Pixel-level ink-only erased patch (100% transparent outside erased English letter strokes!) */}
+    <>
+      {/* Remendo: apaga o texto original na área inteira em que ele estava. */}
       {hasLensPatch && bubble.patchDataUrl && (
         <img
           src={bubble.patchDataUrl}
           alt=""
           draggable={false}
-          className="pointer-events-none absolute inset-0 h-full w-full"
+          style={{
+            left: `${bubble.x * 100}%`,
+            top: `${bubble.y * 100}%`,
+            width: `${bubble.width * 100}%`,
+            height: `${bubble.height * 100}%`,
+          }}
+          className="pointer-events-none absolute"
         />
       )}
+      <FittedBubbleText
+        text={translated}
+        title={`EN: ${bubble.originalText}`}
+        // Remonta quando o tamanho da página muda (zoom/janela) para medir de novo.
+        key={`${containerWidth}x${containerHeight}`}
+        style={{
+          left: `${tx * 100}%`,
+          top: `${ty * 100}%`,
+          width: `${tw * 100}%`,
+          height: `${th * 100}%`,
+          backgroundColor: plate ? "rgba(16, 20, 32, 0.94)" : solidBox ? bg : "transparent",
+          borderRadius: plate ? "8px" : solidBox ? "40%" : undefined,
+          padding: plate ? "2px 6px" : undefined,
+          color: plate ? "#F8FAFC" : bubble.textHex,
+          lineHeight: 1.08,
+        }}
+        textShadow={textHalo}
+      />
+    </>
+  );
+}
+
+/** Texto do balão com a maior fonte que cabe de verdade (ver lib/fitText.ts). */
+function FittedBubbleText({
+  text,
+  title,
+  style,
+  textShadow,
+}: {
+  text: string;
+  title: string;
+  style: CSSProperties;
+  textShadow?: string;
+}) {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const textRef = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    if (boxRef.current && textRef.current) fitFontSize(boxRef.current, textRef.current);
+  }, [text]);
+  return (
+    <div
+      ref={boxRef}
+      title={title}
+      style={style}
+      className="pointer-events-auto absolute flex items-center justify-center overflow-hidden text-center font-manga-bubble font-bold"
+    >
       <span
-        style={{ textShadow: textHalo }}
-        className="relative z-10 max-h-full w-full px-0.5"
+        ref={textRef}
+        lang="pt-BR"
+        style={{ textShadow, hyphens: "auto", overflowWrap: "anywhere" }}
+        className="relative z-10 block w-full px-0.5"
       >
-        {translated}
+        {text}
       </span>
     </div>
   );

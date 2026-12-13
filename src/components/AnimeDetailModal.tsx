@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  PlayCircle,
   ArrowDownToLine,
   CalendarClock,
   Check,
@@ -38,6 +39,9 @@ import type {
   UnifiedAnimeHub,
   UpsertEntryInput,
 } from "../types/anime";
+import type { PlayerLaunch, PlayerSource, WatchedUnit } from "../types/player";
+import { PackPicker } from "./player/PackPicker";
+import { isMultiSeason, packEpisodeLabel } from "../lib/pack";
 import { AnimeCard } from "./AnimeCard";
 import { MediaLibraryControls } from "./MediaLibraryControls";
 
@@ -83,6 +87,8 @@ interface AnimeDetailModalProps {
   onLibraryEntryUpdated?: (entry: LibraryEntry) => void;
   onLibraryEntryRemoved?: (entryKey: string) => void;
   onCreateList?: (name: string) => Promise<CustomList | null>;
+  /** Abre o player embutido (stream do torrent ou arquivo já baixado). */
+  onWatch?: (launch: PlayerLaunch) => void;
 }
 
 export function AnimeDetailModal({
@@ -111,6 +117,7 @@ export function AnimeDetailModal({
   onLibraryEntryUpdated,
   onLibraryEntryRemoved,
   onCreateList,
+  onWatch,
 }: AnimeDetailModalProps) {
   const t = uiCopy(lang);
   const [sourceFilter, setSourceFilter] = useState<"all" | "episodes" | "torrents">("all");
@@ -119,6 +126,8 @@ export function AnimeDetailModal({
   const [codecFilter, setCodecFilter] = useState("Todos");
   const [showWatchedGrid, setShowWatchedGrid] = useState(false);
   const [epChunkPage, setEpChunkPage] = useState(0);
+  /** Pacote (temporada/série inteira) esperando a escolha do episódio. */
+  const [packPick, setPackPick] = useState<{ magnet: string; item: ExternalTorrentItem } | null>(null);
 
   const media = hub?.media ?? previewItem;
 
@@ -213,6 +222,93 @@ export function AnimeDetailModal({
 
   const haveCount = hub?.downloadedEpisodes.length ?? 0;
   const missingCount = hub?.missingEpisodes.length ?? 0;
+
+  // --- Player embutido: monta o pedido (stream do torrent ou arquivo local) ---
+  const buildLaunch = (source: PlayerSource, ep: number | null, item?: ExternalTorrentItem): PlayerLaunch => {
+    const pt = lang === "pt-BR";
+    // Marcar o episódio na biblioteca ao passar de 90% (também ao retomar pelo "Continuar assistindo").
+    const watchedUnit: WatchedUnit | null =
+      ep != null
+        ? {
+            input: {
+              entryKey: `anime:${media.anilistId}`,
+              mediaKind: "anime",
+              title: primaryTitle,
+              titleAlt: secondaryTitle ?? null,
+              coverUrl: media.coverUrl,
+              year: media.seasonYear ? String(media.seasonYear) : null,
+              score: displayScore ?? null,
+              genres: media.genresPt,
+              anilistId: media.anilistId,
+              malId: media.malId,
+              totalUnits: media.totalEpisodes ?? null,
+            },
+            unitId: String(ep),
+            unitNumber: ep,
+            unitLabel: `EP ${ep}`,
+            completed: true,
+          }
+        : null;
+    return {
+      source,
+      title: primaryTitle,
+      subtitle: ep != null ? (pt ? `Episódio ${ep}` : `Episode ${ep}`) : (item?.title ?? null),
+      coverUrl: media.coverUrl,
+      progressKey: `anime:${media.anilistId}:ep:${ep ?? item?.infoHash ?? "x"}`,
+      malId: media.malId,
+      episode: ep,
+      category: "anime",
+      groupKey: `anime:${media.anilistId}`,
+      watchedUnit,
+      onLibraryEntryUpdated,
+      keepTarget:
+        source.kind === "magnet" && hub
+          ? {
+              folder: hub.localFolderPath,
+              title: media.titleRomaji || media.displayTitle,
+              episodeLabel: ep != null ? `EP ${ep}` : null,
+              episodeNumber: ep,
+              coverUrl: media.coverUrl,
+            }
+          : null,
+      onWatched:
+        watchedUnit && onLibraryEntryUpdated
+          ? () => {
+              void api
+                .libraryToggleUnit(watchedUnit)
+                .then((u) => onLibraryEntryUpdated(u))
+                .catch(() => {});
+            }
+          : undefined,
+      getNext: ep != null ? () => launchForEpisode(ep + 1) : undefined,
+    };
+  };
+  // Episódio `ep`: arquivo da pasta se já baixado, senão o torrent com mais seeders.
+  const launchForEpisode = async (ep: number): Promise<PlayerLaunch | null> => {
+    if (hub && downloadedSet.has(ep)) {
+      const path = await api.playerFindEpisodeFile(hub.localFolderPath, ep).catch(() => null);
+      if (path) return buildLaunch({ kind: "file", path }, ep);
+    }
+    const best = (hub?.nyaaTorrents ?? [])
+      .filter((t) => t.episodeNumber === ep && !t.isBatch && (t.magnetUri || t.torrentUrl))
+      .sort((a, b) => b.seeders - a.seeders)[0];
+    return best ? buildLaunch({ kind: "magnet", magnet: best.magnetUri || best.torrentUrl || "", episode: ep }, ep, best) : null;
+  };
+  const watchTorrent = async (item: ExternalTorrentItem) => {
+    if (!onWatch) return;
+    const ep = item.episodeNumber;
+    // Pacote (temporada/série inteira) ou sem número: escolher o episódio na lista do torrent.
+    if (item.isBatch || ep == null) {
+      const magnet = item.magnetUri || item.torrentUrl || "";
+      if (magnet) setPackPick({ magnet, item });
+      return;
+    }
+    if (ep != null && hub && downloadedSet.has(ep)) {
+      const path = await api.playerFindEpisodeFile(hub.localFolderPath, ep).catch(() => null);
+      if (path) return onWatch(buildLaunch({ kind: "file", path }, ep, item));
+    }
+    onWatch(buildLaunch({ kind: "magnet", magnet: item.magnetUri || item.torrentUrl || "", episode: ep }, ep, item));
+  };
   const weekdayLocal = localizeWeekday(media.weekdayPt, lang);
   const isUnreleased = media.rawStatus === "NOT_YET_RELEASED";
   const seasonLabelLocal = localizeSeasonLabel(media.seasonLabelPt, lang);
@@ -747,6 +843,14 @@ export function AnimeDetailModal({
                         </button>
                       ))}
                     </div>
+                    {hub?.sourcesPending && (
+                      <div className="flex items-center gap-2 text-xs text-[#9DA6C2]">
+                        <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-white/20 border-t-[#FF2E63]" />
+                        {lang === "en"
+                          ? "Looking for torrents, MAL score and more sources…"
+                          : "Buscando torrents, nota MAL e mais fontes…"}
+                      </div>
+                    )}
                   </div>
 
                   {/* Filter Row */}
@@ -875,6 +979,30 @@ export function AnimeDetailModal({
                                     </button>
                                   );
                                 })}
+                                {onWatch &&
+                                  (() => {
+                                    // Assistir: usa o primeiro link deste episódio com magnet já resolvido.
+                                    const ready = ep.links.find((l) => l.savedMagnet);
+                                    if (!ready?.savedMagnet) return null;
+                                    return (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          onWatch(
+                                            buildLaunch(
+                                              { kind: "magnet", magnet: ready.savedMagnet ?? "", episode: ep.episodeNumber },
+                                              ep.episodeNumber,
+                                            ),
+                                          )
+                                        }
+                                        className="anime-btn-ivory h-9 px-3.5 text-xs"
+                                        title={lang === "pt-BR" ? "Assistir agora sem baixar" : "Watch now without downloading"}
+                                      >
+                                        <PlayCircle className="h-3.5 w-3.5" />
+                                        <span>{lang === "pt-BR" ? "Assistir" : "Watch"}</span>
+                                      </button>
+                                    );
+                                  })()}
                               </div>
                             </div>
                           );
@@ -940,6 +1068,25 @@ export function AnimeDetailModal({
                                 </div>
                               </div>
 
+                              {onWatch && (item.magnetUri || item.torrentUrl) && (
+                                <button
+                                  type="button"
+                                  onClick={() => void watchTorrent(item)}
+                                  className="anime-btn-crimson h-9 shrink-0 px-3.5 text-xs"
+                                  title={
+                                    lang === "pt-BR"
+                                      ? onDisk
+                                        ? "Assistir o arquivo já baixado"
+                                        : "Assistir agora sem baixar (streaming)"
+                                      : onDisk
+                                        ? "Watch the downloaded file"
+                                        : "Watch now without downloading (streaming)"
+                                  }
+                                >
+                                  <PlayCircle className="h-3.5 w-3.5" />
+                                  <span>{lang === "pt-BR" ? "Assistir" : "Watch"}</span>
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() =>
@@ -1024,6 +1171,23 @@ export function AnimeDetailModal({
             </div>
           </motion.div>
         </motion.div>
+      )}
+      {open && packPick && (
+        <PackPicker
+          key="pack-picker"
+          lang={lang}
+          title={primaryTitle}
+          load={() => api.streamPackList(packPick.magnet)}
+          sameTorrent={(src) => src.kind === "magnet" && src.magnet === packPick.magnet}
+          onPick={(ep, list) => {
+            const { magnet, item } = packPick;
+            setPackPick(null);
+            const n = ep.extra ? null : ep.episode;
+            const base = buildLaunch({ kind: "magnet", magnet, episode: n, fileId: ep.fileId }, n, item);
+            onWatch?.({ ...base, subtitle: packEpisodeLabel(ep, lang === "pt-BR", isMultiSeason(list)) });
+          }}
+          onClose={() => setPackPick(null)}
+        />
       )}
     </AnimatePresence>
   );

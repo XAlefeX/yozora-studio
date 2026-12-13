@@ -967,18 +967,58 @@ pub async fn get_unified_anime_hub(
             .map(|g| g.app_language())
             .unwrap_or_else(|| "pt-BR".to_string())
     });
-    catalog_api::fetch_unified_anime_hub(
-        &app,
+    // Cache completo → responde na hora.
+    if let Some(hub) = catalog_api::cached_unified_anime_hub(
+        &state.store,
+        &state.torrent,
+        anilist_id,
+        mal_id,
+        &title_query,
+        &active_lang,
+    ) {
+        return Ok(hub);
+    }
+    // Núcleo (AniList + pasta local) volta já; Jikan/DarkMahou/Nyaa/sinopse PT
+    // chegam depois pelo evento `anime-hub-sources`.
+    let (core, ctx) = catalog_api::fetch_unified_anime_hub_core(
         &state.http,
         &state.store,
-        &state.resolver,
         &state.torrent,
         anilist_id,
         mal_id,
         &title_query,
         &active_lang,
     )
-    .await
+    .await?;
+    let request_key = format!("{}:{}", core.media.anilist_id, active_lang);
+    if let Some(inflight) = catalog_api::HubSourcesGuard::try_begin(&request_key) {
+        let (http, store, resolver, torrent) = (
+            state.http.clone(),
+            Arc::clone(&state.store),
+            Arc::clone(&state.resolver),
+            Arc::clone(&state.torrent),
+        );
+        let core_for_sources = core.clone();
+        tauri::async_runtime::spawn(async move {
+            let full = catalog_api::complete_unified_anime_hub(
+                &app,
+                &http,
+                &store,
+                &resolver,
+                &torrent,
+                core_for_sources,
+                ctx,
+                &active_lang,
+            )
+            .await;
+            drop(inflight);
+            let _ = app.emit(
+                "anime-hub-sources",
+                serde_json::json!({ "requestKey": request_key, "hub": full }),
+            );
+        });
+    }
+    Ok(core)
 }
 
 #[tauri::command]
@@ -1072,6 +1112,16 @@ pub async fn run_library_auto_sync(
         only_rule_key.as_deref(),
     )
     .await
+}
+
+/// Tira da lista os downloads concluídos (os arquivos continuam no disco).
+#[tauri::command]
+pub async fn p2p_clear_completed(app: AppHandle, state: State<'_, AppState>) -> AppResult<usize> {
+    let removed = state.torrent.clear_completed().await?;
+    if let Ok(snap) = state.torrent.snapshot().await {
+        let _ = app.emit("p2p-downloads-tick", &snap);
+    }
+    Ok(removed)
 }
 
 #[tauri::command]
@@ -2116,6 +2166,7 @@ pub async fn translate_manga_page_bubbles(
         .map(|g| g.data().settings.clone())
         .unwrap_or_default();
     let lang = target_lang.unwrap_or_else(|| "pt-BR".to_string());
+    manga_ocr::set_ocr_engine(&settings.ocr_engine);
     manga_ocr::translate_manga_page(
         &state.http,
         &state.store,

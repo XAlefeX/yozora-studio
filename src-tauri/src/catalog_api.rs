@@ -271,6 +271,10 @@ pub struct UnifiedAnimeHub {
     pub downloaded_episodes: Vec<u32>,
     pub missing_episodes: Vec<u32>,
     pub auto_sync_enabled: bool,
+    /// true = só o núcleo (AniList + pasta); torrents, nota MAL, DarkMahou e
+    /// sinopse PT chegam depois pelo evento `anime-hub-sources`.
+    #[serde(default)]
+    pub sources_pending: bool,
 }
 
 pub fn genre_to_pt(genre: &str) -> String {
@@ -1702,26 +1706,50 @@ async fn resolve_darkmahou_detail_behind_scenes(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn fetch_unified_anime_hub(
-    app: &AppHandle,
-    client: &Client,
+/// O que o estágio 2 (fontes) precisa saber do estágio 1 (núcleo).
+pub struct HubCoreContext {
+    cache_key: String,
+    search_titles: Vec<String>,
+    nyaa_query: String,
+    is_en: bool,
+    raw_en_synopsis: String,
+    has_synopsis: bool,
+}
+
+static HUB_SOURCES_INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+/// Busca de fontes de um hub em andamento. A chave é liberada quando a guarda
+/// sai de escopo, inclusive se a tarefa entrar em pânico.
+pub struct HubSourcesGuard(String);
+
+impl HubSourcesGuard {
+    /// `None` = já existe uma busca em andamento para essa chave.
+    pub fn try_begin(key: &str) -> Option<HubSourcesGuard> {
+        let inserted = HUB_SOURCES_INFLIGHT
+            .get_or_init(Default::default)
+            .lock()
+            .map(|mut g| g.insert(key.to_string()))
+            .unwrap_or(false);
+        inserted.then(|| HubSourcesGuard(key.to_string()))
+    }
+}
+
+impl Drop for HubSourcesGuard {
+    fn drop(&mut self) {
+        // Um pânico com o lock seguro envenena o Mutex; a chave sai do mesmo jeito.
+        let mut g = match HUB_SOURCES_INFLIGHT.get_or_init(Default::default).lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        g.remove(&self.0);
+    }
+}
+
+fn refresh_cached_hub_local_status(
+    mut hub: UnifiedAnimeHub,
     store: &Arc<Mutex<CatalogStore>>,
-    resolver: &Arc<ShortlinkResolver>,
     torrent: &Arc<TorrentEngine>,
-    anilist_id: Option<u64>,
-    mal_id: Option<u64>,
-    title_query: &str,
-    lang: &str,
-) -> AppResult<UnifiedAnimeHub> {
-    let cache_key = anime_hub_cache_key(anilist_id, mal_id, title_query, lang);
-    if let Ok(guard) = anime_hub_cache().lock()
-        && let Some((ts, cached)) = guard.get(&cache_key)
-        && ts.elapsed() < ANIME_HUB_CACHE_TTL
-    {
-        let mut hub = cached.clone();
-        drop(guard);
-        // Always refresh fast local folder status & saved magnets (<1ms) on cache hit
+) -> UnifiedAnimeHub {
         let mut titles = vec![hub.media.title_romaji.clone()];
         if let Some(ref en) = hub.media.title_english {
             titles.push(en.clone());
@@ -1772,9 +1800,39 @@ pub async fn fetch_unified_anime_hub(
                 hub.darkmahou_episodes = eps;
             }
         }
-        return Ok(hub);
-    }
+        hub
+}
 
+/// Hub completo do cache (com o status da pasta local atualizado), se houver.
+pub fn cached_unified_anime_hub(
+    store: &Arc<Mutex<CatalogStore>>,
+    torrent: &Arc<TorrentEngine>,
+    anilist_id: Option<u64>,
+    mal_id: Option<u64>,
+    title_query: &str,
+    lang: &str,
+) -> Option<UnifiedAnimeHub> {
+    let cache_key = anime_hub_cache_key(anilist_id, mal_id, title_query, lang);
+    let hub = anime_hub_cache()
+        .lock()
+        .ok()?
+        .get(&cache_key)
+        .filter(|(ts, _)| ts.elapsed() < ANIME_HUB_CACHE_TTL)
+        .map(|(_, h)| h.clone())?;
+    Some(refresh_cached_hub_local_status(hub, store, torrent))
+}
+
+/// Estágio 1 (rápido): AniList + pasta local + regra de auto-sync.
+pub async fn fetch_unified_anime_hub_core(
+    client: &Client,
+    store: &Arc<Mutex<CatalogStore>>,
+    torrent: &Arc<TorrentEngine>,
+    anilist_id: Option<u64>,
+    mal_id: Option<u64>,
+    title_query: &str,
+    lang: &str,
+) -> AppResult<(UnifiedAnimeHub, HubCoreContext)> {
+    let cache_key = anime_hub_cache_key(anilist_id, mal_id, title_query, lang);
     let is_en = lang.to_ascii_lowercase().starts_with("en");
     let mut vars = serde_json::Map::new();
     // Jikan-fallback items carry synthetic anilist_id >= 10_000_000; route those via mal_id (`idMal`)!
@@ -1944,102 +2002,31 @@ pub async fn fetch_unified_anime_hub(
     } else {
         media.title_romaji.clone()
     };
-    let (jikan_pair, dm_detail, nyaa_res) = tokio::join!(
-        fetch_jikan_mal_score(client, media.mal_id),
-        async {
-            if is_en {
-                None
-            } else {
-                resolve_darkmahou_detail_behind_scenes(
-                    app,
-                    client,
-                    store,
-                    resolver,
-                    media.mal_id,
-                    &search_titles,
-                )
-                .await
-            }
-        },
-        nyaa::search_nyaa_for_lang(client, &nyaa_query, true, lang)
-    );
-
-    let (mal_score, mal_rank) = jikan_pair;
-
     let raw_en_synopsis = media
         .synopsis
         .clone()
         .unwrap_or_else(|| "Synopsis not yet available.".to_string());
+    let has_synopsis = media.synopsis.is_some();
+    // PT só se já estiver no cache; senão mostra o inglês até as fontes chegarem.
+    let cached_pt = if is_en { None } else { translator::cached_translation(store, &raw_en_synopsis, "pt-BR") };
+    let synopsis_is_pt = cached_pt.is_some();
+    let synopsis_pt = cached_pt.unwrap_or_else(|| raw_en_synopsis.clone());
 
-    let (dm_pt_syn, darkmahou_slug, darkmahou_url, mut darkmahou_episodes) = match dm_detail {
-        Some(dm) => {
-            let s = dm.synopsis.trim().to_string();
-            (
-                (s.len() >= 35).then_some(s),
-                Some(dm.slug),
-                Some(dm.url),
-                dm.episodes,
-            )
-        }
-        None => (None, None, None, Vec::new()),
-    };
-
-    // Sort DarkMahou format buttons per episode strictly: 1080p HEVC first -> 1080p normal second!
-    for ep in &mut darkmahou_episodes {
-        ep.links.sort_by_key(|l| {
-            std::cmp::Reverse(score_video_quality_preference(&l.label, &l.codec_tag))
-        });
-    }
-
-    let synopsis_pt = match dm_pt_syn {
-        Some(pt) => pt,
-        None if media.synopsis.is_some() => {
-            translator::translate_text_cached(client, store, &raw_en_synopsis, "pt-BR").await
-        }
-        None => "Sinopse ainda não disponível.".to_string(),
-    };
-    let synopsis_en = raw_en_synopsis;
-    let synopsis_pt_or_en = if is_en {
-        synopsis_en.clone()
-    } else {
-        synopsis_pt.clone()
-    };
-
-    let (nyaa_torrents, pt_br_torrent_count) = match nyaa_res {
-        Ok(nr) => (nr.items, nr.pt_br_count),
-        Err(_) => (Vec::new(), 0),
-    };
-
-    // Inspect local folder on disk (matching existing anime folders even with fansub/group suffixes!)
     let expected_season = extract_expected_season(&media.title_romaji);
     let root_dl = torrent.default_download_dir();
     let anime_dir = crate::torrent_engine::find_existing_matching_subfolder(&root_dl, &search_titles)
-        .unwrap_or_else(|| {
-            let safe_folder_name =
-                crate::torrent_engine::sanitize_windows_folder_name(&media.title_romaji);
-            root_dl.join(safe_folder_name)
-        });
+        .unwrap_or_else(|| root_dl.join(crate::torrent_engine::sanitize_windows_folder_name(&media.title_romaji)));
     let on_disk_set = scan_downloaded_episodes_in_dir(&anime_dir, expected_season);
-
     let aired_ceiling = media
         .next_episode
         .and_then(|ne| ne.checked_sub(1).filter(|&n| n > 0))
         .or(media.total_episodes)
-        .or_else(|| {
-            nyaa_torrents
-                .iter()
-                .filter_map(|t| t.episode_number)
-                .max()
-        })
         .unwrap_or(0);
-
     let missing_episodes = if aired_ceiling > 0 && aired_ceiling <= 2000 {
         compute_missing_episodes(aired_ceiling, &on_disk_set)
     } else {
         Vec::new()
     };
-    let downloaded_episodes: Vec<u32> = on_disk_set.into_iter().collect();
-
     let rule_key = make_rule_key(&media.title_romaji);
     let auto_sync_enabled = store
         .lock()
@@ -2049,44 +2036,159 @@ pub async fn fetch_unified_anime_hub(
 
     let hub = UnifiedAnimeHub {
         media,
-        mal_score,
-        mal_rank,
+        mal_score: None,
+        mal_rank: None,
         source_pt,
         duration_minutes,
         synonyms,
-        synopsis_pt_or_en,
+        synopsis_pt_or_en: if is_en { raw_en_synopsis.clone() } else { synopsis_pt.clone() },
         synopsis_pt,
-        synopsis_en,
-        synopsis_is_pt: !is_en,
+        synopsis_en: raw_en_synopsis.clone(),
+        synopsis_is_pt: !is_en && synopsis_is_pt,
         characters,
         relations,
         recommendations,
-        darkmahou_slug,
-        darkmahou_url,
-        darkmahou_episodes,
-        nyaa_torrents,
-        pt_br_torrent_count,
+        darkmahou_slug: None,
+        darkmahou_url: None,
+        darkmahou_episodes: Vec::new(),
+        nyaa_torrents: Vec::new(),
+        pt_br_torrent_count: 0,
         local_folder_path: anime_dir.to_string_lossy().to_string(),
-        downloaded_episodes,
+        downloaded_episodes: on_disk_set.into_iter().collect(),
         missing_episodes,
         auto_sync_enabled,
+        sources_pending: true,
     };
+    let ctx = HubCoreContext { cache_key, search_titles, nyaa_query, is_en, raw_en_synopsis, has_synopsis };
+    Ok((hub, ctx))
+}
+
+/// Estágio 2 (lento): nota MAL, DarkMahou, Nyaa e sinopse PT. Guarda no cache.
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_unified_anime_hub(
+    app: &AppHandle,
+    client: &Client,
+    store: &Arc<Mutex<CatalogStore>>,
+    resolver: &Arc<ShortlinkResolver>,
+    torrent: &Arc<TorrentEngine>,
+    mut hub: UnifiedAnimeHub,
+    ctx: HubCoreContext,
+    lang: &str,
+) -> UnifiedAnimeHub {
+    let _ = torrent;
+    let (jikan_pair, dm_detail, nyaa_res) = tokio::join!(
+        fetch_jikan_mal_score(client, hub.media.mal_id),
+        async {
+            if ctx.is_en {
+                None
+            } else {
+                resolve_darkmahou_detail_behind_scenes(app, client, store, resolver, hub.media.mal_id, &ctx.search_titles).await
+            }
+        },
+        nyaa::search_nyaa_for_lang(client, &ctx.nyaa_query, true, lang)
+    );
+    let (mal_score, mal_rank) = jikan_pair;
+    let (dm_pt_syn, darkmahou_slug, darkmahou_url, mut darkmahou_episodes) = match dm_detail {
+        Some(dm) => {
+            let s = dm.synopsis.trim().to_string();
+            ((s.len() >= 35).then_some(s), Some(dm.slug), Some(dm.url), dm.episodes)
+        }
+        None => (None, None, None, Vec::new()),
+    };
+    // Botões de formato por episódio: 1080p HEVC primeiro, depois 1080p normal.
+    for ep in &mut darkmahou_episodes {
+        ep.links.sort_by_key(|l| std::cmp::Reverse(score_video_quality_preference(&l.label, &l.codec_tag)));
+    }
+    if !ctx.is_en {
+        let synopsis_pt = match dm_pt_syn {
+            Some(pt) => pt,
+            None if ctx.has_synopsis => translator::translate_text_cached(client, store, &ctx.raw_en_synopsis, "pt-BR").await,
+            None => "Sinopse ainda não disponível.".to_string(),
+        };
+        hub.synopsis_pt_or_en = synopsis_pt.clone();
+        hub.synopsis_pt = synopsis_pt;
+        hub.synopsis_is_pt = true;
+    }
+    let (nyaa_torrents, pt_br_torrent_count) = match nyaa_res {
+        Ok(nr) => (nr.items, nr.pt_br_count),
+        Err(_) => (Vec::new(), 0),
+    };
+    // Sem total/próximo episódio no AniList, o maior episódio nos torrents vira o teto.
+    if hub.media.next_episode.is_none() && hub.media.total_episodes.is_none()
+        && let Some(ceiling) = nyaa_torrents.iter().filter_map(|t| t.episode_number).max()
+        && ceiling > 0 && ceiling <= 2000
+    {
+        let on_disk: std::collections::BTreeSet<u32> = hub.downloaded_episodes.iter().copied().collect();
+        hub.missing_episodes = compute_missing_episodes(ceiling, &on_disk);
+    }
+    hub.mal_score = mal_score;
+    hub.mal_rank = mal_rank;
+    hub.darkmahou_slug = darkmahou_slug;
+    hub.darkmahou_url = darkmahou_url;
+    hub.darkmahou_episodes = darkmahou_episodes;
+    hub.nyaa_torrents = nyaa_torrents;
+    hub.pt_br_torrent_count = pt_br_torrent_count;
+    hub.sources_pending = false;
 
     if let Ok(mut guard) = anime_hub_cache().lock() {
         if guard.len() > 80 {
             guard.clear();
         }
         let al_key = format!("al:{}:{lang}", hub.media.anilist_id);
-        guard.insert(cache_key, (Instant::now(), hub.clone()));
+        guard.insert(ctx.cache_key, (Instant::now(), hub.clone()));
         guard.insert(al_key, (Instant::now(), hub.clone()));
     }
+    hub
+}
 
-    Ok(hub)
+/// Hub completo de uma vez (prefetch e chamadas internas).
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_unified_anime_hub(
+    app: &AppHandle,
+    client: &Client,
+    store: &Arc<Mutex<CatalogStore>>,
+    resolver: &Arc<ShortlinkResolver>,
+    torrent: &Arc<TorrentEngine>,
+    anilist_id: Option<u64>,
+    mal_id: Option<u64>,
+    title_query: &str,
+    lang: &str,
+) -> AppResult<UnifiedAnimeHub> {
+    if let Some(hub) = cached_unified_anime_hub(store, torrent, anilist_id, mal_id, title_query, lang) {
+        return Ok(hub);
+    }
+    let (core, ctx) = fetch_unified_anime_hub_core(client, store, torrent, anilist_id, mal_id, title_query, lang).await?;
+    Ok(complete_unified_anime_hub(app, client, store, resolver, torrent, core, ctx, lang).await)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hub_sources_guard_releases_key_on_drop_and_on_panic() {
+        let key = "test:guard:drop";
+        let guard = HubSourcesGuard::try_begin(key).expect("primeira busca deve entrar");
+        assert!(
+            HubSourcesGuard::try_begin(key).is_none(),
+            "segunda busca da mesma chave deve ser recusada"
+        );
+        drop(guard);
+        assert!(
+            HubSourcesGuard::try_begin(key).is_some(),
+            "a chave deve ser liberada quando a guarda sai de escopo"
+        );
+
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = HubSourcesGuard::try_begin("test:guard:panic").expect("entra");
+            panic!("falha simulada na busca de fontes");
+        });
+        assert!(panicked.is_err());
+        assert!(
+            HubSourcesGuard::try_begin("test:guard:panic").is_some(),
+            "pânico na tarefa não pode deixar a chave presa"
+        );
+    }
 
     #[test]
     fn portuguese_aliases_should_expand_to_canonical_titles() {

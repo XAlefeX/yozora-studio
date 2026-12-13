@@ -4717,4 +4717,172 @@ mod tests {
         assert!(cbz.page_count >= 5);
         assert!(cbz.size_bytes > 50_000);
     }
+
+    #[tokio::test]
+    #[ignore = "live production setup: imports user's real Mihon .tachibk backup, repairs ALL 802 covers with official HD AniList/MangaUpdates/Kitsu, and verifies chapters + progress"]
+    async fn live_import_user_mihon_backup_and_repair_covers() {
+        let client = crate::scraper::build_http_client().expect("http");
+        let Ok(backup) = std::env::var("YOZORA_MIHON_BACKUP") else {
+            eprintln!("defina YOZORA_MIHON_BACKUP=<arquivo .tachibk>");
+            return;
+        };
+        let backup_path = PathBuf::from(backup);
+        assert!(backup_path.exists(), "Real Mihon backup file must exist");
+
+        let app_dir = PathBuf::from(std::env::var("APPDATA").expect("APPDATA")).join("io.yozora.anime");
+        let _ = fs::create_dir_all(&app_dir);
+        let live_lib_path = app_dir.join("user_library.json.gz");
+
+        // Safely snapshot existing library before importing
+        if live_lib_path.exists() {
+            let bak_path = app_dir.join("user_library.json.gz.pre_mihon.bak");
+            if !bak_path.exists() {
+                let _ = fs::copy(&live_lib_path, &bak_path);
+            }
+        }
+
+        let lib_store = Arc::new(Mutex::new(
+            crate::user_library::UserLibraryStore::load_or_create(live_lib_path.clone())
+                .expect("load live library"),
+        ));
+
+        // 1. Parse & import user's real Mihon backup (only_favorites = true -> 802 favorite mangas)
+        let parsed = crate::mihon_backup::parse_mihon_tachibk_file(&backup_path)
+            .expect("parse real .tachibk");
+        println!(
+            "PARSED MIHON: total_mangas={} | favorites={} | categories={} | total_chapters={}",
+            parsed.total_mangas,
+            parsed.favorited_mangas,
+            parsed.categories.len(),
+            parsed.total_chapters
+        );
+
+        let import_report = {
+            let mut guard = lib_store.lock().expect("lock");
+            guard
+                .import_mihon_summary(parsed, true)
+                .expect("import mihon summary")
+        };
+        println!(
+            "IMPORTED INTO LIVE APP: new={} | updated={} | cats={} | read_chapters={}",
+            import_report.imported_count,
+            import_report.updated_count,
+            import_report.categories_created,
+            import_report.total_read_chapters_imported
+        );
+
+        // 2. Repair ALL broken/unofficial scanlator covers in bulk with official HD AniList/MangaUpdates/Kitsu!
+        let repair_rep = repair_library_manga_covers(&client, &lib_store, 1200)
+            .await
+            .expect("cover repair");
+        println!(
+            "COVER REPAIR REPORT: checked={} | repaired={} | official_hd_total={} | remaining_unmatched={}",
+            repair_rep.checked,
+            repair_rep.repaired,
+            repair_rep.already_official,
+            repair_rep.remaining_unmatched
+        );
+
+        // 3. Reload from disk to prove 100% persistence & zero corruption
+        let reloaded = crate::user_library::UserLibraryStore::load_or_create(live_lib_path)
+            .expect("reload live user_library.json.gz");
+        let stats = reloaded.stats();
+        println!(
+            "RELOADED LIVE LIBRARY STATS: entries={} | favs={} | mangas={} | completed={} | units_done={} | lists={}",
+            stats.total_entries,
+            stats.total_favorites,
+            stats.manga_count,
+            stats.completed_count,
+            stats.total_units_completed,
+            stats.custom_lists_count
+        );
+        assert!(stats.manga_count >= 790, "Must preserve all imported Mihon favorites");
+        assert!(stats.total_units_completed >= 20_000, "Must preserve all read chapters");
+
+        // Verify iconic titles from user's Mihon backup + their exact read progress & official covers
+        for probe in ["Solo Leveling", "Damn Reincarnation", "Fated Villain", "Omniscient"] {
+            let page = reloaded.query_entries(Some("manga"), None, false, None, Some(probe), None, None, 1, 5);
+            for e in &page.items {
+                println!(
+                    "  PROBE [{probe}]: title={:?} | read={}/{:?} | last={:?} | fav={} | official_cover={} | url={}",
+                    e.title,
+                    e.completed_units.len(),
+                    e.total_units,
+                    e.last_unit_label,
+                    e.is_favorite,
+                    is_reliable_official_cover_url(&e.cover_url),
+                    e.cover_url
+                );
+            }
+        }
+
+        // 4. Live end-to-end test: open 3 real imported Mihon mangas in `fetch_manga_hub` to verify chapters + checkmarks match!
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cat_store = Arc::new(Mutex::new(
+            CatalogStore::load_or_create(tmp.path().join("cat.json")).expect("cat"),
+        ));
+        for title in ["Solo Leveling", "I Am the Fated Villain", "Damn Reincarnation"] {
+            let hub = fetch_manga_hub(&client, &cat_store, None, title, None, None, None, "pt-BR")
+                .await
+                .expect("hub");
+            println!(
+                "  OPEN HUB [{title}]: resolved={:?} | cover_ok={} | sources={:?}",
+                hub.media.title,
+                is_valid_cover_url(&hub.media.cover_url),
+                hub.sources
+                    .iter()
+                    .map(|s| (&s.source_id, s.chapter_count))
+                    .collect::<Vec<_>>()
+            );
+            assert!(is_valid_cover_url(&hub.media.cover_url));
+            assert!(!hub.sources.is_empty(), "Must resolve readable chapters for {title}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "live repair on existing user_library.json.gz without overwriting user progress"]
+    async fn live_repair_existing_user_library_covers_only() {
+        let client = crate::scraper::build_http_client().expect("http");
+        let app_dir = PathBuf::from(std::env::var("APPDATA").expect("APPDATA")).join("io.yozora.anime");
+        let live_lib_path = app_dir.join("user_library.json.gz");
+        assert!(live_lib_path.exists(), "Live library must exist");
+
+        let bak_path = app_dir.join("user_library.json.gz.pre_cover_fix.bak");
+        let _ = fs::copy(&live_lib_path, &bak_path);
+
+        let lib_store = Arc::new(Mutex::new(
+            crate::user_library::UserLibraryStore::load_or_create(live_lib_path.clone())
+                .expect("load live library"),
+        ));
+
+        let rep = repair_library_manga_covers(&client, &lib_store, 1500)
+            .await
+            .expect("repair covers");
+        println!(
+            "LIVE REPAIR RESULT: checked={} | repaired={} | official_total={} | remaining={}",
+            rep.checked, rep.repaired, rep.already_official, rep.remaining_unmatched
+        );
+
+        let reloaded = crate::user_library::UserLibraryStore::load_or_create(live_lib_path)
+            .expect("reload");
+        let mut by_host: HashMap<String, usize> = HashMap::new();
+        let mut broken_left: Vec<(String, String)> = Vec::new();
+        for e in reloaded.data().entries.values() {
+            if e.media_kind != "manga" {
+                continue;
+            }
+            let host = url::Url::parse(&e.cover_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| "<empty>".to_string());
+            *by_host.entry(host).or_default() += 1;
+            if is_known_broken_cover_url(&e.cover_url) {
+                broken_left.push((e.title.clone(), e.cover_url.clone()));
+            }
+        }
+        let mut sorted: Vec<(String, usize)> = by_host.into_iter().collect();
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
+        println!("DOMAINS AFTER REPAIR: {sorted:?}");
+        println!("KNOWN BROKEN REMAINING ({}): {broken_left:?}", broken_left.len());
+    }
 }

@@ -1,13 +1,8 @@
 {
-  "name": "yozora-studio",
+  "name": "yozora-anime",
   "private": true,
-  "version": "2.0.0-beta.1",
-  "license": "MIT",
-  "description": "Yozora Studio — Open-source Anime, Movies & TV, and Manga desktop hub with native P2P BitTorrent, AI speech-bubble translation, Mihon backup import, and multi-cloud sync",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/XAlefeX/yozora-studio.git"
-  },
+  "version": "2.1.0",
+  "description": "Yozora Anime — Catálogo sazonal e cliente BitTorrent P2P nativo em Rust + Tauri v2",
   "type": "module",
   "scripts": {
     "dev": "vite",

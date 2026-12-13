@@ -39,9 +39,28 @@ pub struct TranslatedSpeechBubble {
     /// High-contrast text color (`#111318` for light bubbles, `#F8FAFC` for dark boxes)
     pub text_hex: String,
     pub is_dark_box: bool,
-    /// Google Lens / Samsung style pixel-level RGBA PNG patch that erases ONLY the original text ink
-    /// strokes using local background interpolation while staying 100% transparent everywhere else!
+    /// Remendo RGBA que apaga o texto original (chapado no balão uniforme, por tinta no resto),
+    /// desenhado em x/y/width/height; transparente fora do que apaga.
     pub patch_data_url: Option<String>,
+    /// Texto sobre o desenho (narração, legenda, janela de sistema): o leitor desenha uma placa
+    /// escura semitransparente em vez de remendo.
+    #[serde(default)]
+    pub plate: bool,
+    /// Onde o português é diagramado (x, y, largura, altura normalizados), quando difere da
+    /// área do remendo; sem isso vale x/y/width/height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_rect: Option<[f32; 4]>,
+}
+
+/// Retângulo `r` (x, y, w, h normalizados) crescido `gx`/`gy` (fração do tamanho) de cada
+/// lado, sem sair de `bound`.
+fn grow_within(r: (f32, f32, f32, f32), gx: f32, gy: f32, bound: (f32, f32, f32, f32)) -> [f32; 4] {
+    let (bx2, by2) = (bound.0 + bound.2, bound.1 + bound.3);
+    let x1 = (r.0 - r.2 * gx).max(bound.0);
+    let y1 = (r.1 - r.3 * gy).max(bound.1);
+    let x2 = (r.0 + r.2 * (1.0 + gx)).min(bx2);
+    let y2 = (r.1 + r.3 * (1.0 + gy)).min(by2);
+    [x1, y1, (x2 - x1).max(0.0), (y2 - y1).max(0.0)]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -315,6 +334,81 @@ struct BubbleCluster {
     x2: f32,
     y2: f32,
     lines: Vec<RawOcrLineBox>,
+}
+
+/// OCR do Google Lens ligado (padrão) ou só o local (`ocrs`). Gravado pelo
+/// comando a cada tradução, a partir de `LibrarySettings.ocr_engine`.
+static USE_LENS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Depuração da bancada: `YOZORA_OCR_DEBUG=1` mostra o que o Lens leu e o que foi descartado.
+fn ocr_debug() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("YOZORA_OCR_DEBUG").is_some())
+}
+
+pub fn set_ocr_engine(engine: &str) {
+    USE_LENS.store(engine != "local", std::sync::atomic::Ordering::Relaxed);
+}
+
+fn lens_enabled() -> bool {
+    USE_LENS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn has_cjk(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(c as u32, 0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0xFF00..=0xFFEF)
+    })
+}
+
+/// Texto do balão a partir das linhas do Lens: latim junta com espaço (CAIXA ALTA
+/// vira frase normal, melhor para o tradutor); japonês/chinês/coreano juntam direto.
+fn lens_bubble_text(lines: &[RawOcrLineBox]) -> String {
+    // Japonês/chinês juntam sem espaço; coreano separa palavras com espaço, como o latim.
+    let tight = |c: Option<char>| c.is_some_and(|c| matches!(c as u32, 0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xFF00..=0xFFEF));
+    let mut out = String::new();
+    for l in lines {
+        let t = l.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !out.is_empty() && !(tight(out.chars().last()) && tight(t.chars().next())) {
+            out.push(' ');
+        }
+        out.push_str(t);
+    }
+    let letters: Vec<char> = out.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    let upper = letters.iter().filter(|c| c.is_ascii_uppercase()).count();
+    if letters.len() >= 4 && upper * 10 >= letters.len() * 9 {
+        sentence_case(&out)
+    } else {
+        out
+    }
+}
+
+/// "HELLO THERE! I CAN'T" → "Hello there! I can't".
+fn sentence_case(s: &str) -> String {
+    let chars: Vec<char> = s.to_lowercase().chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut cap_next = true;
+    for (i, &c) in chars.iter().enumerate() {
+        if c.is_alphabetic() {
+            let prev_word = i > 0 && chars[i - 1].is_alphanumeric();
+            let next_word = chars.get(i + 1).is_some_and(|n| n.is_alphanumeric());
+            let lone_i = c == 'i' && !prev_word && !next_word;
+            if cap_next || lone_i {
+                out.extend(c.to_uppercase());
+                cap_next = false;
+            } else {
+                out.push(c);
+            }
+        } else {
+            out.push(c);
+            if matches!(c, '.' | '!' | '?') {
+                cap_next = true;
+            }
+        }
+    }
+    out
 }
 
 fn is_meaningful_manga_text(text: &str) -> bool {
@@ -1289,6 +1383,212 @@ fn build_lens_ink_erased_patch(
     Some(format!("data:image/png;base64,{b64}"))
 }
 
+/// Remendo "chapado" para balão de cor uniforme: cobre a área do texto (com margem de 2×
+/// a altura da linha, até 60 px) inteira com a cor do balão, protegendo só o que encosta na
+/// borda da área (contorno do balão, quadro, desenho de fora). Some com tudo do original —
+/// tinta, cinza da borda suavizada e letras que o OCR não marcou. Devolve o PNG e o
+/// retângulo coberto (normalizado), ou `None` se o fundo não for uniforme ou se a área for
+/// mais desenho que texto (aí vale o remendo por tinta).
+fn build_solid_bubble_patch(orig: &RgbImage, lines: &[RawOcrLineBox], bg_rgb: [u8; 3]) -> Option<(String, [f32; 4])> {
+    let (ow, oh) = (orig.width(), orig.height());
+    if lines.is_empty() || ow < 8 || oh < 8 {
+        return None;
+    }
+    let mut hs: Vec<f32> = lines.iter().map(|l| (l.y2 - l.y1).max(1.0)).collect();
+    hs.sort_by(|a, b| a.total_cmp(b));
+    let m = (hs[hs.len() / 2] * 2.0).clamp(10.0, 60.0);
+    let tx1 = lines.iter().map(|l| l.x1).fold(f32::MAX, f32::min);
+    let ty1 = lines.iter().map(|l| l.y1).fold(f32::MAX, f32::min);
+    let tx2 = lines.iter().map(|l| l.x2).fold(0.0_f32, f32::max);
+    let ty2 = lines.iter().map(|l| l.y2).fold(0.0_f32, f32::max);
+    let bx1 = (tx1 - m).max(0.0).floor() as u32;
+    let by1 = (ty1 - m).max(0.0).floor() as u32;
+    let bx2 = ((tx2 + m).ceil() as u32).min(ow);
+    let by2 = ((ty2 + m).ceil() as u32).min(oh);
+    if bx2 <= bx1 + 6 || by2 <= by1 + 6 {
+        return None;
+    }
+    let (bw, bh) = ((bx2 - bx1) as usize, (by2 - by1) as usize);
+    if bw * bh > 2_500_000 {
+        return None;
+    }
+    // Mais sensível que o remendo por tinta: o cinza fraco da borda das letras também conta.
+    let bg_l = rgb_luma(bg_rgb);
+    let mut non_bg = vec![false; bw * bh];
+    for y in 0..bh {
+        for x in 0..bw {
+            let p = orig.get_pixel(bx1 + x as u32, by1 + y as u32).0;
+            non_bg[y * bw + x] = rgb_manhattan(p, bg_rgb) > 30 || rgb_luma(p).abs_diff(bg_l) > 14;
+        }
+    }
+    // Protege o que encosta na borda da área (contorno/quadro/desenho de fora). A borda de
+    // cima/baixo da própria imagem não semeia proteção: tiras de webtoon cortam balões ali.
+    let mut protected = vec![false; bw * bh];
+    let mut visited = vec![false; bw * bh];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut comp: Vec<usize> = Vec::new();
+    for y in 0..bh {
+        for x in 0..bw {
+            let oy = by1 + y as u32;
+            let edge = x == 0 || x + 1 == bw || (y == 0 && oy > 0) || (y + 1 == bh && oy + 1 < oh);
+            let start = y * bw + x;
+            if !edge || visited[start] || !non_bg[start] {
+                continue;
+            }
+            comp.clear();
+            visited[start] = true;
+            queue.push_back(start);
+            while let Some(cur) = queue.pop_front() {
+                comp.push(cur);
+                let (cx, cy) = (cur % bw, cur / bw);
+                for (dx, dy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+                    let (nx, ny) = (cx as i32 + dx, cy as i32 + dy);
+                    if nx >= 0 && ny >= 0 && (nx as usize) < bw && (ny as usize) < bh {
+                        let ni = ny as usize * bw + nx as usize;
+                        if !visited[ni] && non_bg[ni] {
+                            visited[ni] = true;
+                            queue.push_back(ni);
+                        }
+                    }
+                }
+            }
+            if comp.len() >= 16 {
+                for &i in &comp {
+                    protected[i] = true;
+                }
+            }
+        }
+    }
+    // Texto grudado no desenho (título estilizado com brilho encostando na arte): a proteção
+    // engoliu as letras. Igual ao remendo por tinta, desiste se menos de 42% da tinta das
+    // linhas pode ser apagada — senão o português sairia por cima do original.
+    let (mut line_ink, mut line_ink_protected) = (0usize, 0usize);
+    for l in lines {
+        let lx1 = ((l.x1.floor() as i64 - bx1 as i64).max(0) as usize).min(bw);
+        let ly1 = ((l.y1.floor() as i64 - by1 as i64).max(0) as usize).min(bh);
+        let lx2 = ((l.x2.ceil() as i64 - bx1 as i64).max(0) as usize).min(bw);
+        let ly2 = ((l.y2.ceil() as i64 - by1 as i64).max(0) as usize).min(bh);
+        for y in ly1..ly2 {
+            for x in lx1..lx2 {
+                let i = y * bw + x;
+                if non_bg[i] {
+                    line_ink += 1;
+                    if protected[i] {
+                        line_ink_protected += 1;
+                    }
+                }
+            }
+        }
+    }
+    if line_ink > 0 && (line_ink - line_ink_protected) * 100 < line_ink * 42 {
+        return None;
+    }
+    // Fundo precisa ser uniforme e a área não pode ser quase toda desenho.
+    let (mut bg_total, mut bg_close, mut ink_free) = (0usize, 0usize, 0usize);
+    for y in 0..bh {
+        for x in 0..bw {
+            let i = y * bw + x;
+            if protected[i] {
+                continue;
+            }
+            if non_bg[i] {
+                ink_free += 1;
+            } else {
+                bg_total += 1;
+                if rgb_manhattan(orig.get_pixel(bx1 + x as u32, by1 + y as u32).0, bg_rgb) <= 18 {
+                    bg_close += 1;
+                }
+            }
+        }
+    }
+    if bg_total == 0 || bg_close * 100 < bg_total * 85 || ink_free * 100 > bw * bh * 35 {
+        return None;
+    }
+    let mut patch = RgbaImage::from_pixel(bw as u32, bh as u32, Rgba([0, 0, 0, 0]));
+    for y in 0..bh {
+        for x in 0..bw {
+            if !protected[y * bw + x] {
+                patch.put_pixel(x as u32, y as u32, Rgba([bg_rgb[0], bg_rgb[1], bg_rgb[2], 255]));
+            }
+        }
+    }
+    let mut png = Vec::new();
+    DynamicImage::ImageRgba8(patch).write_to(&mut Cursor::new(&mut png), ImageFormat::Png).ok()?;
+    let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png));
+    let rect = [
+        bx1 as f32 / ow as f32,
+        by1 as f32 / oh as f32,
+        bw as f32 / ow as f32,
+        bh as f32 / oh as f32,
+    ];
+    Some((url, rect))
+}
+
+/// Área para cobrir o texto quando não há remendo (placa ou caixa na cor do balão): a união
+/// das linhas com folga de `factor`× a altura da linha (4–40 px) — letras estilizadas
+/// costumam passar do retângulo do OCR. Normalizada e sem sair da imagem.
+fn cover_rect(lines: &[RawOcrLineBox], ow: u32, oh: u32, factor: f32) -> (f32, f32, f32, f32) {
+    let (ow_f, oh_f) = (ow.max(1) as f32, oh.max(1) as f32);
+    let mut hs: Vec<f32> = lines.iter().map(|l| (l.y2 - l.y1).max(1.0)).collect();
+    hs.sort_by(|a, b| a.total_cmp(b));
+    let m = hs.get(hs.len() / 2).map_or(4.0, |h| (h * factor).clamp(4.0, 40.0));
+    let x1 = (lines.iter().map(|l| l.x1).fold(f32::MAX, f32::min) - m).max(0.0);
+    let y1 = (lines.iter().map(|l| l.y1).fold(f32::MAX, f32::min) - m).max(0.0);
+    let x2 = (lines.iter().map(|l| l.x2).fold(0.0_f32, f32::max) + m).min(ow_f);
+    let y2 = (lines.iter().map(|l| l.y2).fold(0.0_f32, f32::max) + m).min(oh_f);
+    (x1 / ow_f, y1 / oh_f, (x2 - x1).max(0.0) / ow_f, (y2 - y1).max(0.0) / oh_f)
+}
+
+/// Palavras que existem igual em inglês e português (ou termos de jogo comuns): não viram nome.
+const SHARED_WORDS: [&str; 34] = [
+    "mana", "real", "total", "final", "normal", "animal", "hotel", "ideal", "cruel", "natural", "original", "legal",
+    "terror", "horror", "idea", "status", "level", "boss", "rank", "skill", "quest", "game", "online", "okay", "hmmm",
+    "haha", "hahaha", "ahhh", "wow", "ugh", "tsk", "huhu", "hehe", "hehehe",
+];
+
+/// Nomes que o tradutor devolveu sem traduzir voltam com maiúscula. A fala em CAIXA ALTA
+/// vira frase normal antes de traduzir, e os nomes perdem a maiúscula no caminho.
+fn restore_name_case(original: &str, translated: &str) -> String {
+    let originals: std::collections::HashSet<String> = original
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4)
+        .map(str::to_lowercase)
+        .collect();
+    let fix = |word: &str, out: &mut String| {
+        let low = word.to_lowercase();
+        let all_lower = word.chars().all(|c| !c.is_uppercase());
+        if all_lower && word.chars().count() >= 4 && originals.contains(&low) && !SHARED_WORDS.contains(&low.as_str()) {
+            let mut cs = word.chars();
+            if let Some(first) = cs.next() {
+                out.extend(first.to_uppercase());
+                out.extend(cs);
+            }
+        } else {
+            out.push_str(word);
+        }
+    };
+    let mut out = String::with_capacity(translated.len());
+    let mut word = String::new();
+    for c in translated.chars() {
+        if c.is_alphanumeric() {
+            word.push(c);
+        } else {
+            fix(&word, &mut out);
+            word.clear();
+            out.push(c);
+        }
+    }
+    fix(&word, &mut out);
+    out
+}
+
+/// Texto fora de balão (sobre o desenho) só fica se for texto de verdade: 5+ letras
+/// latinas e não marca d'água. Ruído curto ("00", "YOF") e frases de plataforma em
+/// chinês sobre a arte ficam de fora.
+fn keep_text_over_art(text: &str) -> bool {
+    text.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 5 && !is_scanlator_watermark(text)
+}
+
 /// Checks if a single alphabetic token looks like plausible English (not garbled JP/CN/KR brush OCR!)
 fn is_plausible_english_word(raw: &str) -> bool {
     let cleaned: String = raw
@@ -1743,7 +2043,8 @@ async fn translate_bubbles_with_context(
     if originals.is_empty() {
         return (Vec::new(), "ocrs".to_string());
     }
-    if target_lang.to_ascii_lowercase().starts_with("en") {
+    let cjk = originals.iter().any(|t| has_cjk(t));
+    if target_lang.to_ascii_lowercase().starts_with("en") && !cjk {
         return (originals.to_vec(), "ocrs (EN)".to_string());
     }
 
@@ -1769,8 +2070,11 @@ async fn translate_bubbles_with_context(
     // Sends all page bubbles separated by blank lines so Google's neural MT sees the full
     // dialogue context across panels without corrupting numbered markers!
     let joined = originals.join("\n\n");
-    let batch_translated =
-        translator::translate_text_cached(client, store, &joined, "pt-BR").await;
+    let batch_translated = if cjk {
+        translator::translate_text_cached_auto(client, store, &joined, target_lang).await
+    } else {
+        translator::translate_text_cached(client, store, &joined, "pt-BR").await
+    };
 
     let paragraphs: Vec<String> = batch_translated
         .split("\n\n")
@@ -1796,8 +2100,13 @@ async fn translate_bubbles_with_context(
         let http = client.clone();
         let st = Arc::clone(store);
         let text = orig.clone();
+        let target = target_lang.to_string();
         async move {
-            let tr = translator::translate_text_cached(&http, &st, &text, "pt-BR").await;
+            let tr = if cjk {
+                translator::translate_text_cached_auto(&http, &st, &text, &target).await
+            } else {
+                translator::translate_text_cached(&http, &st, &text, "pt-BR").await
+            };
             polish_manga_ptbr(&tr)
         }
     });
@@ -1982,9 +2291,10 @@ pub async fn translate_manga_page(
     next_image_url: Option<&str>,
 ) -> AppResult<MangaPageTranslationResult> {
     let cache_key = format!(
-        "{image_url}|{target_lang}|{provider}|{}|{}",
+        "{image_url}|{target_lang}|{provider}|{}|{}|lens={}",
         prev_image_url.unwrap_or(""),
-        next_image_url.unwrap_or("")
+        next_image_url.unwrap_or(""),
+        lens_enabled()
     );
     if let Ok(guard) = translated_page_cache().lock()
         && let Some((ts, cached)) = guard.get(&cache_key)
@@ -2101,7 +2411,16 @@ async fn translate_manga_page_from_bytes_with_neighbors(
         is_dark: bool,
         patch_data_url: Option<String>,
         erase_only: bool,
+        plate: bool,
+        text_rect: Option<[f32; 4]>,
     }
+
+    // Google Lens (padrão) roda dentro do bloco pesado via `block_on`; se falhar, OCR local.
+    let use_lens = lens_enabled();
+    let lens_client = client.clone();
+    let rt = tokio::runtime::Handle::current();
+    let lens_used = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lens_used_in = Arc::clone(&lens_used);
 
     // Run CPU-intensive seam stitching + image enhancement + neural OCR + bubble clustering on Tokio blocking pool
     let (orig_w, orig_h, detected_bubbles) = tokio::task::spawn_blocking(move || -> AppResult<(u32, u32, Vec<DetectedBubbleRaw>)> {
@@ -2185,7 +2504,40 @@ async fn translate_manga_page_from_bytes_with_neighbors(
             y_start = y_end.saturating_sub(overlap);
         }
 
-        let per_tile_lines: Vec<(usize, Vec<RawOcrLineBox>)> = tile_ranges
+        let lens_lines: Option<Vec<RawOcrLineBox>> = if use_lens {
+            match rt.block_on(crate::lens_ocr::recognize(&lens_client, &stitched_rgb, "pt-BR")) {
+                Ok(lines) => Some(
+                    lines
+                        .into_iter()
+                        .map(|l| RawOcrLineBox {
+                            x1: l.x1 * proc_w / orig_w as f32,
+                            y1: l.y1 * proc_h / stitched_h as f32,
+                            x2: l.x2 * proc_w / orig_w as f32,
+                            y2: l.y2 * proc_h / stitched_h as f32,
+                            text: l.text,
+                        })
+                        .collect(),
+                ),
+                Err(e) => {
+                    crate::logging::write("WARN", &format!("Lens falhou, usando OCR local: {e}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if ocr_debug() && let Some(lines) = &lens_lines {
+            eprintln!("[ocr] Lens leu {} linhas", lines.len());
+            for l in lines {
+                eprintln!("[ocr]   linha: {:?}", l.text);
+            }
+        }
+        let from_lens = lens_lines.is_some();
+        lens_used_in.store(from_lens, std::sync::atomic::Ordering::Relaxed);
+        let per_tile_lines: Vec<(usize, Vec<RawOcrLineBox>)> = if let Some(lines) = lens_lines {
+            vec![(0, lines)]
+        } else {
+            tile_ranges
             .par_iter()
             .enumerate()
             .filter_map(|(tile_idx, &(ys, ye))| {
@@ -2229,7 +2581,8 @@ async fn translate_manga_page_from_bytes_with_neighbors(
                 }
                 Some((tile_idx, found))
             })
-            .collect();
+            .collect()
+        };
 
         // CRITICAL: Deduplicate same-row duplicate detections (e.g. a cropped/garbled sub-box
         // sitting on the EXACT same vertical baseline across an overlapping tile seam) using
@@ -2250,7 +2603,7 @@ async fn translate_manga_page_from_bytes_with_neighbors(
         let mut raw_tagged: Vec<(usize, RawOcrLineBox)> = Vec::new();
         for (tile_idx, batch) in per_tile_lines {
             for candidate in batch {
-                if is_spiky_border_hallucination(&candidate, &proc_rgb) {
+                if !from_lens && is_spiky_border_hallucination(&candidate, &proc_rgb) {
                     continue;
                 }
                 let ch = (candidate.y2 - candidate.y1).max(1.0);
@@ -2301,7 +2654,7 @@ async fn translate_manga_page_from_bytes_with_neighbors(
             .into_par_iter()
             .filter_map(|mut cl| {
                 // Drop spiky/garbled individual edge lines inside a cluster BEFORE cleaning
-                if cl.lines.len() >= 2 {
+                if !from_lens && cl.lines.len() >= 2 {
                     cl.lines.retain(|ln| {
                         let toks: Vec<&str> = ln.text.split_whitespace().collect();
                         toks.iter().any(|t| is_plausible_english_word(t))
@@ -2321,14 +2674,30 @@ async fn translate_manga_page_from_bytes_with_neighbors(
                 let vis_y1 = st_y1.max(top_apron_f);
                 let vis_y2 = st_y2.min(page_end_f);
                 if vis_y2 <= vis_y1 + 4.0 {
+                    if ocr_debug() {
+                        eprintln!("[ocr] fora da página: {:?}", lens_bubble_text(&cl.lines));
+                    }
                     return None;
                 }
 
-                let raw_clean = clean_manga_ocr_english(&cl.lines);
-                let clean_en = trim_garbled_edge_words(&raw_clean);
-                if !is_translatable_english_dialogue(&clean_en) {
-                    return None;
-                }
+                // Lens: texto limpo em qualquer idioma (sem os filtros de OCR inglês).
+                let clean_en = if from_lens {
+                    let t = lens_bubble_text(&cl.lines);
+                    if t.chars().filter(|c| c.is_alphanumeric()).count() < 2 || is_scanlator_watermark(&t) {
+                        if ocr_debug() {
+                            eprintln!("[ocr] curto/marca d'água: {t:?}");
+                        }
+                        return None;
+                    }
+                    t
+                } else {
+                    let raw_clean = clean_manga_ocr_english(&cl.lines);
+                    let clean_en = trim_garbled_edge_words(&raw_clean);
+                    if !is_translatable_english_dialogue(&clean_en) {
+                        return None;
+                    }
+                    clean_en
+                };
 
                 // Initial normalized bounds in `stitched_rgb` for bubble background validation
                 let pad_x = 5.0_f32;
@@ -2338,17 +2707,29 @@ async fn translate_manga_page_from_bytes_with_neighbors(
                 let init_nx2 = ((cl.x2 + pad_x) / proc_w).clamp(init_nx1 + 0.01, 1.0);
                 let init_ny2 = ((cl.y2 + pad_y) / proc_h).clamp(init_ny1 + 0.01, 1.0);
 
-                let (bg_rgb, bg_hex, text_hex, is_dark) = validate_and_sample_bubble_ring(
-                    &stitched_rgb,
-                    init_nx1,
-                    init_ny1,
-                    init_nx2,
-                    init_ny2,
-                )?;
+                // Fundo não uniforme: no OCR local era sinal de letra inventada sobre o desenho;
+                // com o Lens é texto de verdade (narração, legenda, janela de sistema) e vira
+                // uma placa escura no lugar de sumir.
+                let (bg_rgb, bg_hex, text_hex, is_dark, plate) =
+                    match validate_and_sample_bubble_ring(&stitched_rgb, init_nx1, init_ny1, init_nx2, init_ny2) {
+                        Some((rgb, bg, txt, dark)) => (rgb, bg, txt, dark, false),
+                        None if from_lens && keep_text_over_art(&clean_en) => {
+                            if ocr_debug() {
+                                eprintln!("[ocr] sobre o desenho (placa): {clean_en:?}");
+                            }
+                            ([16, 20, 32], "#101420".to_string(), "#F8FAFC".to_string(), true, true)
+                        }
+                        None => {
+                            if ocr_debug() {
+                                eprintln!("[ocr] fundo não uniforme (descartado): {clean_en:?}");
+                            }
+                            return None;
+                        }
+                    };
 
                 // Orphan single-glyph sweep on `stitched_rgb`
                 let mut prepended_i = false;
-                for (li, ln) in cl.lines.iter_mut().enumerate() {
+                for (li, ln) in cl.lines.iter_mut().enumerate().filter(|_| !from_lens) {
                     let (new_x1, new_x2, expanded_left) = sweep_orphan_glyphs_in_line(
                         &stitched_rgb,
                         ln,
@@ -2447,31 +2828,54 @@ async fn translate_manga_page_from_bytes_with_neighbors(
                 let nx2 = ((local_x2 + 5.0) / orig_w as f32).clamp(nx1 + 0.01, 1.0);
                 let ny2 = ((local_y2 + 4.0) / orig_h as f32).clamp(ny1 + 0.01, 1.0);
 
-                // Build Google Lens style transparent RGBA patch directly on `orig_rgb` (1:1 pixel coords!)
-                let patch_data_url = build_lens_ink_erased_patch(
-                    &orig_rgb,
-                    nx1,
-                    ny1,
-                    nx2,
-                    ny2,
-                    orig_w as f32,
-                    orig_h as f32,
-                    &local_lines,
-                    bg_rgb,
-                    is_dark,
-                )?;
+                // Remendo: chapado na cor do balão quando o fundo é uniforme (some com tudo do
+                // original, inclusive o cinza das bordas das letras); senão o remendo por tinta.
+                // Placa (texto sobre o desenho) não tem remendo: o leitor desenha a placa.
+                let text_rect = (nx1, ny1, nx2 - nx1, ny2 - ny1);
+                let mut layout_rect: Option<[f32; 4]> = None;
+                let (patch_data_url, (x, y, w, h)) = if plate {
+                    // Texto sobre o desenho tem brilho/contorno largo: folga maior.
+                    (None, cover_rect(&local_lines, orig_w, orig_h, 0.6))
+                } else if let Some((url, r)) = build_solid_bubble_patch(&orig_rgb, &local_lines, bg_rgb) {
+                    // O português (mais longo) ganha um pouco mais de espaço, sem sair da área apagada.
+                    layout_rect = Some(grow_within(text_rect, 0.15, 0.20, (r[0], r[1], r[2], r[3])));
+                    (Some(url), (r[0], r[1], r[2], r[3]))
+                } else {
+                    let ink = build_lens_ink_erased_patch(
+                        &orig_rgb,
+                        nx1,
+                        ny1,
+                        nx2,
+                        ny2,
+                        orig_w as f32,
+                        orig_h as f32,
+                        &local_lines,
+                        bg_rgb,
+                        is_dark,
+                    );
+                    // OCR local sem remendo era sinal de leitura ruim; com o Lens o balão fica
+                    // (o leitor cobre com a cor do balão em vez de deixar o inglês à mostra).
+                    if ink.is_none() && !from_lens {
+                        return None;
+                    }
+                    // Sem remendo, o leitor cobre com uma caixa na cor do balão: com folga.
+                    let rect = if ink.is_some() { text_rect } else { cover_rect(&local_lines, orig_w, orig_h, 0.35) };
+                    (ink, rect)
+                };
 
                 Some(DetectedBubbleRaw {
-                    x: nx1,
-                    y: ny1,
-                    w: nx2 - nx1,
-                    h: ny2 - ny1,
+                    x,
+                    y,
+                    w,
+                    h,
                     text: final_en,
                     bg_hex,
                     text_hex,
                     is_dark,
-                    patch_data_url: Some(patch_data_url),
+                    patch_data_url,
                     erase_only: !owns_text,
+                    plate,
+                    text_rect: layout_rect,
                 })
             })
             .collect();
@@ -2505,11 +2909,16 @@ async fn translate_manga_page_from_bytes_with_neighbors(
         model,
     )
     .await;
+    let engine_label = if lens_used.load(std::sync::atomic::Ordering::Relaxed) {
+        engine_label.replace("OCRS Neural", "Google Lens").replace("ocrs", "Google Lens")
+    } else {
+        engine_label
+    };
 
     let mut translated_all = vec![String::new(); detected_bubbles.len()];
     for (pos, &orig_idx) in translatable_indices.iter().enumerate() {
         if let Some(tr) = translated_subset.get(pos) {
-            translated_all[orig_idx] = tr.clone();
+            translated_all[orig_idx] = restore_name_case(&originals[pos], tr);
         }
     }
 
@@ -2529,6 +2938,8 @@ async fn translate_manga_page_from_bytes_with_neighbors(
             text_hex: b.text_hex,
             is_dark_box: b.is_dark,
             patch_data_url: b.patch_data_url,
+            plate: b.plate,
+            text_rect: b.text_rect,
         })
         .collect();
 
@@ -2542,6 +2953,26 @@ async fn translate_manga_page_from_bytes_with_neighbors(
     };
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod lens_text_tests {
+    use super::*;
+
+    fn line(t: &str) -> RawOcrLineBox {
+        RawOcrLineBox { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0, text: t.into() }
+    }
+
+    #[test]
+    fn lens_bubble_text_joins_latin_with_spaces_and_cjk_without() {
+        assert_eq!(
+            lens_bubble_text(&[line("HELLO THERE!"), line("I CAN'T GO BACK"), line("NOW.")]),
+            "Hello there! I can't go back now."
+        );
+        assert_eq!(lens_bubble_text(&[line("Mixed Case stays"), line("as is")]), "Mixed Case stays as is");
+        assert_eq!(lens_bubble_text(&[line("行くぞ、"), line("仲間たち")]), "行くぞ、仲間たち");
+        assert_eq!(lens_bubble_text(&[line("안녕하세요"), line("친구")]), "안녕하세요 친구", "coreano usa espaço entre palavras");
+    }
 }
 
 #[cfg(test)]
@@ -2582,6 +3013,38 @@ mod tests {
             trim_garbled_edge_words("Wmd wwwu if I want to pay for my mother's medical bills adpon"),
             "If I want to pay for my mother's medical bills"
         );
+    }
+
+    /// Ao vivo: página sintética → Lens → balões → tradução PT-BR → patch de apagar.
+    /// `YOZORA_LENS_SAMPLE=<png> cargo test --lib lens_pipeline_live -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "live test: Google Lens + tradução"]
+    async fn lens_pipeline_live_synthetic_page() {
+        let sample = std::env::var("YOZORA_LENS_SAMPLE").expect("defina YOZORA_LENS_SAMPLE");
+        let client = crate::scraper::build_http_client().expect("http");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // usa os modelos locais já baixados pelo app (cópia), sem baixar nada
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let src = std::path::Path::new(&appdata).join("io.yozora.anime").join("ocr_models");
+            let dst = tmp.path().join("ocr_models");
+            std::fs::create_dir_all(&dst).unwrap();
+            for f in ["text-detection.onnx", "text-recognition.onnx"] {
+                let _ = std::fs::copy(src.join(f), dst.join(f));
+            }
+        }
+        let store = Arc::new(Mutex::new(CatalogStore::load_or_create(tmp.path().join("cat.json")).expect("store")));
+        set_ocr_engine("lens");
+        let bytes = std::fs::read(sample).unwrap();
+        let res = translate_manga_page_from_bytes(&client, &store, tmp.path(), "Teste", "local://sample", bytes, "pt-BR", "builtin", None, None, None)
+            .await
+            .expect("pipeline");
+        println!("motor: {} · {} ms", res.engine_label, res.elapsed_ms);
+        for b in &res.bubbles {
+            println!("[{:.2},{:.2} {:.2}x{:.2}] {:?} → {:?} patch={}", b.x, b.y, b.width, b.height, b.original_text, b.translated_text, b.patch_data_url.is_some());
+        }
+        assert!(res.engine_label.contains("Google Lens"));
+        assert!(res.bubbles.len() >= 2, "achou balões");
+        assert!(res.bubbles.iter().any(|b| b.original_text.contains("仲間")), "japonês vertical reconhecido");
     }
 
     #[tokio::test]
@@ -2643,7 +3106,7 @@ mod tests {
     #[ignore = "live diagnostic on user screenshot chapters: Fated Villain Ch.375 & Starting With x10 Ch.13"]
     async fn live_diag_user_screenshot_chapters() {
         let client = crate::scraper::build_http_client().expect("http");
-        let model_dir = std::env::temp_dir().join("yozora_ocr_models");
+        let model_dir = PathBuf::from(std::env::var("APPDATA").expect("APPDATA")).join("io.yozora.anime");
         let engine = get_or_init_ocr_engine(&client, &model_dir)
             .await
             .expect("ocr engine");
@@ -2758,7 +3221,7 @@ mod tests {
         let client = crate::scraper::build_http_client().expect("http");
         let out_dir = std::env::temp_dir().join("yozora_ocr_test");
         let _ = fs::create_dir_all(&out_dir);
-        let model_dir = std::env::temp_dir().join("yozora_ocr_models");
+        let model_dir = PathBuf::from(std::env::var("APPDATA").expect("APPDATA")).join("com.darkmahou.studio");
         let store = Arc::new(Mutex::new(
             CatalogStore::load_or_create(out_dir.join("test_store.json")).expect("store"),
         ));
@@ -2958,9 +3421,9 @@ mod tests {
     #[ignore = "live visual verification of the user's EXACT 5 screenshot bug pages with seam stitching"]
     async fn live_verify_user_5_screenshots_fixed() {
         let client = crate::scraper::build_http_client().expect("http");
-        let out_dir = std::env::temp_dir().join("yozora_ocr_visual_check");
+        let out_dir = std::env::temp_dir().join("yozora_ocr_user_fix");
         let _ = fs::create_dir_all(&out_dir);
-        let model_dir = std::env::temp_dir().join("yozora_ocr_models");
+        let model_dir = PathBuf::from(std::env::var("APPDATA").expect("APPDATA")).join("io.yozora.anime");
         let store = Arc::new(Mutex::new(
             CatalogStore::load_or_create(out_dir.join("store.json")).expect("store"),
         ));
@@ -3051,5 +3514,249 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Título estilizado sobre o desenho: as letras encostam numa arte que vai até a borda
+    /// da área. O remendo sólido não pode "dar certo" sem apagar nada — tem que desistir.
+    #[test]
+    fn solid_patch_refuses_text_tangled_with_art() {
+        use image::Rgb;
+        let mut img = RgbImage::from_pixel(240, 120, Rgb([255, 255, 255]));
+        // arte escura que entra pela esquerda e encosta nas letras
+        for y in 50..70 {
+            for x in 0..60 {
+                img.put_pixel(x, y, Rgb([90, 30, 20]));
+            }
+        }
+        for i in 0..6 {
+            for y in 52..68 {
+                for x in (60 + i * 20)..(72 + i * 20) {
+                    img.put_pixel(x, y, Rgb([20, 10, 10]));
+                }
+            }
+            // emenda: cada letra encosta na próxima (brilho/contorno contínuo)
+            for y in 58..62 {
+                for x in (72 + i * 20)..(80 + i * 20) {
+                    img.put_pixel(x.min(239), y, Rgb([120, 50, 20]));
+                }
+            }
+        }
+        let lines = vec![RawOcrLineBox { x1: 58.0, y1: 50.0, x2: 182.0, y2: 70.0, text: "SPIRIT SORCERER".into() }];
+        assert!(build_solid_bubble_patch(&img, &lines, [255, 255, 255]).is_none());
+    }
+
+    #[test]
+    fn cover_rect_adds_margin_proportional_to_line_height() {
+        let lines = vec![
+            RawOcrLineBox { x1: 100.0, y1: 200.0, x2: 300.0, y2: 240.0, text: "A".into() },
+            RawOcrLineBox { x1: 110.0, y1: 245.0, x2: 290.0, y2: 285.0, text: "B".into() },
+        ];
+        let (x, y, w, h) = cover_rect(&lines, 800, 1000, 0.35);
+        // linha de 40 px → folga de 14 px (0,35×) de cada lado
+        assert!((x * 800.0 - 86.0).abs() < 0.5 && (y * 1000.0 - 186.0).abs() < 0.5, "{x} {y}");
+        assert!((w * 800.0 - 228.0).abs() < 0.5 && (h * 1000.0 - 113.0).abs() < 0.5, "{w} {h}");
+        let (_, yp, _, _) = cover_rect(&lines, 800, 1000, 0.6);
+        assert!((yp * 1000.0 - 176.0).abs() < 0.5, "placa: folga de 24 px (0,6×): {yp}");
+        let (x0, _, _, _) = cover_rect(&[RawOcrLineBox { x1: 2.0, y1: 10.0, x2: 50.0, y2: 30.0, text: "C".into() }], 800, 1000, 0.35);
+        assert_eq!(x0, 0.0, "não sai da imagem");
+    }
+
+    #[test]
+    fn text_box_grows_but_stays_inside_the_erased_area() {
+        let r = grow_within((0.40, 0.40, 0.20, 0.10), 0.15, 0.20, (0.35, 0.36, 0.40, 0.20));
+        assert!((r[0] - 0.37).abs() < 1e-5 && (r[1] - 0.38).abs() < 1e-5, "{r:?}");
+        assert!((r[2] - 0.26).abs() < 1e-5 && (r[3] - 0.14).abs() < 1e-5, "{r:?}");
+        let c = grow_within((0.40, 0.40, 0.20, 0.10), 0.5, 0.5, (0.38, 0.39, 0.24, 0.12));
+        let want = [0.38, 0.39, 0.24, 0.12];
+        assert!(c.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5), "não passa da área apagada: {c:?}");
+    }
+
+    #[test]
+    fn names_kept_untranslated_get_their_capital_back() {
+        assert_eq!(
+            restore_name_case("The second wife of the direct line annisillia", "A segunda esposa da linha direta annisillia"),
+            "A segunda esposa da linha direta Annisillia"
+        );
+        assert_eq!(restore_name_case("Slothful lucy", "Lucy preguiçosa"), "Lucy preguiçosa");
+        assert_eq!(restore_name_case("Benevolent princess phoenia", "Princesa benevolente phoenia"), "Princesa benevolente Phoenia");
+        assert_eq!(
+            restore_name_case("There was no trace of mana in his body.", "Não havia traço de mana em seu corpo."),
+            "Não havia traço de mana em seu corpo.",
+            "palavra comum que coincide (mana) não vira nome"
+        );
+        assert_eq!(restore_name_case("Is it real?", "É real?"), "É real?");
+    }
+
+    #[test]
+    fn text_over_art_is_kept_only_when_it_is_real_text() {
+        assert!(keep_text_over_art("Dissipation..."));
+        assert!(keep_text_over_art("Slothful lucy"));
+        assert!(keep_text_over_art("-Quest-"));
+        assert!(!keep_text_over_art("00"));
+        assert!(!keep_text_over_art("YOF"), "ruído curto");
+        assert!(!keep_text_over_art("让好故事生生不息"), "frase de plataforma chinesa sobre o desenho");
+        assert!(!keep_text_over_art("Asurascans.Com"), "marca d'água");
+    }
+
+    /// Balão branco com contorno preto, texto preto com borda cinza suavizada e uma letra
+    /// solta fora das linhas detectadas: o remendo sólido apaga tudo menos o contorno.
+    #[test]
+    fn solid_patch_covers_all_text_and_keeps_the_outline() {
+        use image::Rgb;
+        let (w, h) = (220u32, 140u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+        // contorno do balão (retângulo de 3 px)
+        for x in 20..200 {
+            for t in 0..3 {
+                img.put_pixel(x, 20 + t, Rgb([0, 0, 0]));
+                img.put_pixel(x, 117 + t, Rgb([0, 0, 0]));
+            }
+        }
+        for y in 20..120 {
+            for t in 0..3 {
+                img.put_pixel(20 + t, y, Rgb([0, 0, 0]));
+                img.put_pixel(197 + t, y, Rgb([0, 0, 0]));
+            }
+        }
+        // "letras": blocos pretos com 2 px de cinza claro em volta (antialiasing)
+        let mut ink = |x0: u32, y0: u32, x1: u32, y1: u32| {
+            for y in y0.saturating_sub(2)..y1 + 2 {
+                for x in x0.saturating_sub(2)..x1 + 2 {
+                    let inside = x >= x0 && x < x1 && y >= y0 && y < y1;
+                    img.put_pixel(x, y, if inside { Rgb([10, 10, 10]) } else { Rgb([215, 215, 215]) });
+                }
+            }
+        };
+        for i in 0..6 {
+            ink(50 + i * 20, 52, 62 + i * 20, 68);
+        }
+        ink(96, 86, 106, 100); // letra solta abaixo da linha detectada
+        let lines = vec![RawOcrLineBox { x1: 48.0, y1: 50.0, x2: 172.0, y2: 70.0, text: "HELLO THERE".into() }];
+        let (url, rect) = build_solid_bubble_patch(&img, &lines, [255, 255, 255]).expect("balão uniforme → remendo sólido");
+        let b64 = url.strip_prefix("data:image/png;base64,").unwrap();
+        let patch = image::load_from_memory(&base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap().to_rgba8();
+        let (px, py) = ((rect[0] * w as f32).round() as u32, (rect[1] * h as f32).round() as u32);
+        let mut out = img.clone();
+        for (x, y, p) in patch.enumerate_pixels() {
+            if p.0[3] > 0 && px + x < w && py + y < h {
+                let a = f32::from(p.0[3]) / 255.0;
+                let o = out.get_pixel(px + x, py + y).0;
+                let mix = |c: u8, d: u8| (f32::from(c) * a + f32::from(d) * (1.0 - a)).round() as u8;
+                out.put_pixel(px + x, py + y, Rgb([mix(p.0[0], o[0]), mix(p.0[1], o[1]), mix(p.0[2], o[2])]));
+            }
+        }
+        for y in 24..116 {
+            for x in 24..196 {
+                assert!(out.get_pixel(x, y).0[0] >= 245, "sobrou tinta/fantasma em ({x},{y}): {:?}", out.get_pixel(x, y).0);
+            }
+        }
+        assert_eq!(out.get_pixel(21, 60).0, [0, 0, 0], "contorno do balão intacto");
+        assert_eq!(out.get_pixel(110, 21).0, [0, 0, 0], "contorno de cima intacto");
+        assert!(rect[3] * h as f32 >= 40.0, "a área coberta inclui a letra solta: {rect:?}");
+    }
+
+    // ---------------------------------------------------------------------
+    // Bancada do tradutor com páginas reais (docs/ESTADO.md → "Bancada do tradutor").
+    //  1) YOZORA_OCR_BENCH=<pasta> cargo test --lib ocr_bench_fetch -- --ignored --nocapture
+    //  2) YOZORA_OCR_BENCH=<pasta> cargo test --lib ocr_bench_run -- --ignored --nocapture
+    //  3) servir a pasta (python -m http.server) e abrir bench.html (copiado de scripts/).
+    // ---------------------------------------------------------------------
+
+    fn bench_dir() -> PathBuf {
+        let dir = PathBuf::from(std::env::var("YOZORA_OCR_BENCH").expect("defina YOZORA_OCR_BENCH=<pasta>"));
+        fs::create_dir_all(&dir).expect("pasta da bancada");
+        dir
+    }
+
+    #[tokio::test]
+    #[ignore = "bancada: baixa páginas reais de mangá (rede)"]
+    async fn ocr_bench_fetch_pages() {
+        let dir = bench_dir();
+        let client = crate::scraper::build_http_client().expect("http");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Mutex::new(CatalogStore::load_or_create(tmp.path().join("cat.json")).expect("store")));
+        let titles = std::env::var("YOZORA_OCR_BENCH_TITLES").unwrap_or_else(|_| {
+            "Damn Reincarnation;The Extra's Academy Survival Guide;I Can Snatch 999 Types of Abilities;Hero X Demon Queen".into()
+        });
+        let per_title: usize = std::env::var("YOZORA_OCR_BENCH_PAGES").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        for (ti, title) in titles.split(';').map(str::trim).filter(|t| !t.is_empty()).enumerate() {
+            let hub = match crate::manga_api::fetch_manga_hub(&client, &store, None, title, None, None, None, "pt-BR").await {
+                Ok(h) => h,
+                Err(e) => {
+                    println!("PULOU {title}: hub {e}");
+                    continue;
+                }
+            };
+            let Some(src) = hub.sources.iter().find(|s| !s.chapters.is_empty()) else {
+                println!("PULOU {title}: sem fonte com capítulos");
+                continue;
+            };
+            // Capítulo do começo da obra (a lista vem do mais novo para o mais antigo).
+            let ch = &src.chapters[src.chapters.len().saturating_sub(5).min(src.chapters.len() - 1)];
+            let pages = match crate::manga_api::fetch_manga_chapter_pages(&client, &src.source_id, &ch.url).await {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("PULOU {title}: páginas {e}");
+                    continue;
+                }
+            };
+            // Pula a capa/créditos: páginas 2.. do capítulo.
+            for (pi, page) in pages.pages.iter().skip(1).take(per_title).enumerate() {
+                match crate::manga_api::fetch_manga_page_bytes(&client, &page.image_url, &page.referer).await {
+                    Ok((mime, bytes)) => {
+                        let ext = if mime.contains("png") { "png" } else if mime.contains("webp") { "webp" } else { "jpg" };
+                        let name = format!("{:02}_{:02}.{ext}", ti + 1, pi + 1);
+                        fs::write(dir.join(&name), &bytes).unwrap();
+                        println!("{name}: {title} · {} · {} KB", src.source_name, bytes.len() / 1024);
+                    }
+                    Err(e) => println!("falhou página {pi} de {title}: {e}"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "bancada: Google Lens + tradução em páginas reais (rede)"]
+    async fn ocr_bench_run() {
+        let dir = bench_dir();
+        let client = crate::scraper::build_http_client().expect("http");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let src = Path::new(&appdata).join("io.yozora.anime").join("ocr_models");
+            let dst = tmp.path().join("ocr_models");
+            fs::create_dir_all(&dst).unwrap();
+            for f in ["text-detection.onnx", "text-recognition.onnx"] {
+                let _ = fs::copy(src.join(f), dst.join(f));
+            }
+        }
+        let store = Arc::new(Mutex::new(CatalogStore::load_or_create(tmp.path().join("cat.json")).expect("store")));
+        set_ocr_engine("lens");
+        let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| matches!(p.extension().and_then(|x| x.to_str()), Some("jpg" | "jpeg" | "png" | "webp")))
+            .collect();
+        files.sort();
+        let mut pages = Vec::new();
+        for f in &files {
+            let bytes = fs::read(f).unwrap();
+            let Ok(img) = image::load_from_memory(&bytes) else { continue };
+            let name = f.file_name().unwrap().to_string_lossy().to_string();
+            match translate_manga_page_from_bytes(&client, &store, tmp.path(), "Bancada", &format!("bench://{name}"), bytes, "pt-BR", "builtin", None, None, None).await {
+                Ok(res) => {
+                    println!("{name}: {} balões · {} ms · {}", res.bubbles.len(), res.elapsed_ms, res.engine_label);
+                    pages.push(serde_json::json!({
+                        "file": name, "width": img.width(), "height": img.height(),
+                        "engine": res.engine_label, "ms": res.elapsed_ms, "bubbles": res.bubbles,
+                    }));
+                }
+                Err(e) => println!("{name}: ERRO {e}"),
+            }
+        }
+        fs::write(dir.join("bench.json"), serde_json::to_vec_pretty(&pages).unwrap()).unwrap();
+        let viewer = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("scripts").join("bench_tradutor.html");
+        let _ = fs::copy(viewer, dir.join("bench.html"));
+        println!("bench.json com {} páginas em {}", pages.len(), dir.display());
     }
 }

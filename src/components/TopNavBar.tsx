@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { motion } from "framer-motion";
 import {
+  Bug,
+  Sparkles,
   BookOpen,
   CalendarDays,
   ChevronLeft,
@@ -41,6 +43,10 @@ interface TopNavBarProps {
   onOpenWallpaperItem: (item: WallpaperItem) => void;
   favoritesCount?: number;
   onOpenSettings: () => void;
+  onOpenFeedback?: () => void;
+  /** Versão nova disponível nesta sessão (selo no topo). */
+  updateVersion?: string | null;
+  onOpenUpdate?: () => void;
 }
 
 export function TopNavBar({
@@ -60,6 +66,9 @@ export function TopNavBar({
   onOpenWallpaperItem,
   favoritesCount = 0,
   onOpenSettings,
+  onOpenFeedback,
+  updateVersion,
+  onOpenUpdate,
 }: TopNavBarProps) {
   const t = uiCopy(lang);
   const pt = lang === "pt-BR";
@@ -394,6 +403,30 @@ export function TopNavBar({
                 )}
               </button>
             </div>
+          )}
+
+          {updateVersion && onOpenUpdate && (
+            <button
+              type="button"
+              onClick={onOpenUpdate}
+              title={pt ? `Atualização disponível: ${updateVersion}` : `Update available: ${updateVersion}`}
+              className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-[#10B981]/60 bg-[#10B981]/15 px-3 text-xs font-semibold text-[#6EE7B7] hover:bg-[#10B981]/25"
+            >
+              <Sparkles className="h-4 w-4" />
+              <span className="hidden lg:inline">{pt ? "Atualizar" : "Update"}</span>
+            </button>
+          )}
+
+          {onOpenFeedback && (
+            <button
+              type="button"
+              onClick={onOpenFeedback}
+              title={pt ? "Relatar bug / Sugerir melhoria" : "Report bug / Suggest"}
+              aria-label={pt ? "Relatar bug" : "Report bug"}
+              className="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-white/[0.15] bg-[#0B0F1D]/78 text-[#C5CBE0] hover:border-[#FF2E63]/60 hover:text-white"
+            >
+              <Bug className="h-4 w-4" />
+            </button>
           )}
 
           {/* Dedicated Settings Hub Gear Button */}

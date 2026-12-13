@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 
 use crate::mal::normalize_search_text;
@@ -209,7 +208,7 @@ pub fn extract_title_hint_from_video_filename(filename: &str) -> Option<String> 
     }
 }
 
-fn is_video_filename(name_lower: &str) -> bool {
+pub(crate) fn is_video_filename(name_lower: &str) -> bool {
     let incomplete = [".part", ".aria2", ".!qb", ".tmp", ".crdownload", ".download"];
     if incomplete.iter().any(|ext| name_lower.ends_with(ext)) {
         return false;
@@ -700,72 +699,13 @@ pub fn is_unrelated_spinoff(target_title: &str, candidate_title: &str) -> bool {
     !target_wants_movie && movie_markers.iter().any(|m| norm_cand.contains(m))
 }
 
-fn scan_dir_recursive(
-    dir: &Path,
-    expected_season: Option<u32>,
-    depth: u8,
-    out: &mut BTreeSet<u32>,
-    title_hints: &mut Vec<String>,
-) {
-    if depth > 2 || !dir.exists() {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            scan_dir_recursive(&path, expected_season, depth + 1, out, title_hints);
-            continue;
-        }
-        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let low = fname.to_lowercase();
-        if !is_video_filename(&low) {
-            continue;
-        }
-        if let Ok(meta) = entry.metadata()
-            && meta.len() == 0
-        {
-            continue;
-        }
-
-        if title_hints.len() < 3
-            && let Some(hint) = extract_title_hint_from_video_filename(fname)
-            && !title_hints.iter().any(|h| h.eq_ignore_ascii_case(&hint))
-        {
-            title_hints.push(hint);
-        }
-
-        let parsed = parse_torrent_release(fname);
-        if !season_is_compatible(expected_season, &parsed) {
-            continue;
-        }
-        match parsed.kind {
-            EpisodeKind::Single(ep) => {
-                out.insert(ep);
-            }
-            EpisodeKind::Range(a, b) => {
-                for ep in a..=b {
-                    out.insert(ep);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 pub fn scan_downloaded_episodes_and_hints(
     folder: &Path,
     expected_season: Option<u32>,
 ) -> (BTreeSet<u32>, Vec<String>) {
-    let mut set = BTreeSet::new();
-    let mut hints = Vec::new();
-    scan_dir_recursive(folder, expected_season, 0, &mut set, &mut hints);
-    (set, hints)
+    // Uma passada + cache por mtime (ver folder_scan.rs).
+    let scan = crate::folder_scan::scan_folder(folder, expected_season);
+    (scan.episodes, scan.hints)
 }
 
 pub fn scan_downloaded_episodes_in_dir(
@@ -787,11 +727,12 @@ pub fn compute_missing_episodes(aired_or_total: u32, downloaded: &BTreeSet<u32>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]
-    fn real_anime_filenames_and_folders_must_parse_100_percent() {
-        // Fansub bracketed + underscore filenames
+    fn real_d_animes_filenames_and_folders_must_parse_100_percent() {
+        // AniLiberty bracketed + underscore filenames from D:\Animes
         let shinja = parse_torrent_release(
             "Shinja_Zero_no_Megami_sama_to_Hajimeru_Isekai_Kouryaku_[07]_[HEVC].mkv",
         );

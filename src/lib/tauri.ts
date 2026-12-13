@@ -49,6 +49,8 @@ import type {
   OfflineCbzChapter,
   OfflineMangaFolder,
   P2pDownloadItem,
+  P2pDownloadCompletedEvent,
+  AnimeHubSourcesEvent,
   P2pSessionSnapshot,
   SeasonalAnime,
   SeriesAutoSyncRule,
@@ -62,6 +64,24 @@ import type {
   UpsertEntryInput,
   WallpaperItem,
 } from "../types/anime";
+import type {
+  AppSettings,
+  FeedbackDraft,
+  HoleRect,
+  HostInput,
+  KeepTarget,
+  PlayerAvailability,
+  PlayerOpened,
+  PlayerOpenRequest,
+  PlayerStateSnapshot,
+  SkipInterval,
+  StreamProgress,
+  UpdateInfo,
+  UpdateProgress,
+  WatchCategory,
+  WatchProgress,
+  PackListing,
+} from "../types/player";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -779,6 +799,121 @@ export const api = {
 
   p2pRemove: (id: number, deleteFiles = false) =>
     invoke<void>("p2p_remove", { id, deleteFiles }),
+
+  // --- Player embutido (libmpv) + streaming sem disco ---
+  playerAvailability: () =>
+    isTauriRuntime()
+      ? invoke<PlayerAvailability>("player_availability")
+      : Promise.resolve({ available: false, reason: "Fora do app", version: null } as PlayerAvailability),
+  playerOpen: (req: PlayerOpenRequest) => invoke<PlayerOpened>("player_open", { req }),
+  playerCommand: (action: string, value?: string | number | boolean | null) =>
+    invoke<void>("player_command", { action, value: value ?? null }),
+  playerSetLayout: (video: HoleRect, holes: HoleRect[]) =>
+    invoke<void>("player_set_layout", {
+      video: { x: video.x, y: video.y, w: video.w, h: video.h },
+      holes,
+    }),
+  playerClose: () => (isTauriRuntime() ? invoke<void>("player_close") : Promise.resolve()),
+  playerSetFullscreen: (on: boolean) => invoke<void>("player_set_fullscreen", { on }),
+  playerFindEpisodeFile: (folder: string, episode: number) =>
+    invoke<string | null>("player_find_episode_file", { folder, episode }),
+  watchProgressList: () =>
+    isTauriRuntime() ? invoke<WatchProgress[]>("watch_progress_list") : Promise.resolve([] as WatchProgress[]),
+  watchHistoryRemove: (key: string) => invoke<boolean>("watch_history_remove", { key }),
+  /** Episódios de um torrent na ordem de assistir (só metadados, nada é baixado). */
+  streamPackList: (magnet: string) => invoke<PackListing>("stream_pack_list", { magnet }),
+  /** Mesmo para um torrent da aba Downloads. */
+  streamPackListP2p: (infoHash: string) => invoke<PackListing>("stream_pack_list_p2p", { infoHash }),
+  /** "Continuar assistindo": um item por obra, mais recentes primeiro. */
+  watchContinueList: (category: WatchCategory) =>
+    isTauriRuntime()
+      ? invoke<WatchProgress[]>("watch_continue_list", { category })
+      : Promise.resolve([] as WatchProgress[]),
+  streamKeep: (target: KeepTarget) =>
+    invoke<void>("stream_keep", {
+      folder: target.folder,
+      title: target.title,
+      episodeLabel: target.episodeLabel ?? null,
+      episodeNumber: target.episodeNumber ?? null,
+      coverUrl: target.coverUrl ?? null,
+    }),
+  // --- Atualização, feedback, log e sistema ---
+  appVersion: () => (isTauriRuntime() ? invoke<string>("app_version") : Promise.resolve("dev")),
+  updateCheck: () => invoke<UpdateInfo | null>("update_check"),
+  updateInstall: (info: UpdateInfo) => invoke<void>("update_install", { info }),
+  updateTakeNotes: () =>
+    isTauriRuntime() ? invoke<UpdateInfo | null>("update_take_notes") : Promise.resolve(null),
+  feedbackDiagnostics: () => invoke<string>("feedback_diagnostics"),
+  feedbackBuild: (p: { kind: string; title: string; description: string; steps: string; diagnostics: string | null }) =>
+    invoke<FeedbackDraft>("feedback_build", p),
+  logFrontendError: (message: string) =>
+    isTauriRuntime() ? invoke<void>("log_frontend_error", { message }).catch(() => {}) : Promise.resolve(),
+  logsFolderPath: () => invoke<string | null>("logs_folder_path"),
+  appSetAutostart: (enabled: boolean) => invoke<boolean>("app_set_autostart", { enabled }),
+  onUpdateProgress: (h: (p: UpdateProgress) => void): Promise<UnlistenFn> =>
+    isTauriRuntime() ? listen<UpdateProgress>("update-progress", (e) => h(e.payload)) : Promise.resolve(() => {}),
+  onUpdateCheckRequested: (h: () => void): Promise<UnlistenFn> =>
+    isTauriRuntime() ? listen("update-check-requested", () => h()) : Promise.resolve(() => {}),
+  onAppVisibility: (h: (p: { visible: boolean }) => void): Promise<UnlistenFn> =>
+    isTauriRuntime() ? listen<{ visible: boolean }>("app-visibility", (e) => h(e.payload)) : Promise.resolve(() => {}),
+
+  appSettingsGet: () => invoke<AppSettings>("app_settings_get"),
+  appSettingsSet: (patch: Record<string, unknown>) => invoke<AppSettings>("app_settings_set", { patch }),
+  onPlayerState: (h: (s: PlayerStateSnapshot) => void): Promise<UnlistenFn> =>
+    isTauriRuntime() ? listen<PlayerStateSnapshot>("player-state", (e) => h(e.payload)) : Promise.resolve(() => {}),
+  onPlayerInput: (h: (i: HostInput) => void): Promise<UnlistenFn> =>
+    isTauriRuntime() ? listen<HostInput>("player-input", (e) => h(e.payload)) : Promise.resolve(() => {}),
+  onPlayerEnded: (h: (p: { reason: number; error: number }) => void): Promise<UnlistenFn> =>
+    isTauriRuntime()
+      ? listen<{ reason: number; error: number }>("player-ended", (e) => h(e.payload))
+      : Promise.resolve(() => {}),
+  onPlayerSkip: (h: (p: { intervals: SkipInterval[] }) => void): Promise<UnlistenFn> =>
+    isTauriRuntime()
+      ? listen<{ intervals: SkipInterval[] }>("player-skip", (e) => h(e.payload))
+      : Promise.resolve(() => {}),
+  onStreamProgress: (h: (p: StreamProgress) => void): Promise<UnlistenFn> =>
+    isTauriRuntime() ? listen<StreamProgress>("stream-progress", (e) => h(e.payload)) : Promise.resolve(() => {}),
+  /** Player fechou (posição já gravada): bom momento para atualizar o "Continuar assistindo". */
+  onPlayerClosed: (h: () => void): Promise<UnlistenFn> =>
+    isTauriRuntime() ? listen("player-closed", () => h()) : Promise.resolve(() => {}),
+  /** Só dev: `YOZORA_PLAYER_UI=<vídeo>` pede para abrir o player pela interface. */
+  onDevOpenPlayer: (h: (p: { path: string; startAt: number }) => void): Promise<UnlistenFn> =>
+    isTauriRuntime()
+      ? listen<{ path: string; startAt: number }>("dev-open-player", (e) => h(e.payload))
+      : Promise.resolve(() => {}),
+
+  // --- Exclusões (sempre Lixeira, só dentro das pastas de mídia) ---
+  mangaCbzRemoveJob: (jobId: string) =>
+    invoke<CbzDownloadJob[]>("manga_cbz_remove_job", { jobId }),
+  mangaDeleteOfflineFolder: (path: string) =>
+    invoke<void>("manga_delete_offline_folder", { path }),
+  libraryDeleteAnimeFolder: (path: string) =>
+    invoke<void>("library_delete_anime_folder", { path }),
+  seriesStopTracking: (imdbId: string) =>
+    invoke<boolean>("series_stop_tracking", { imdbId }),
+  deleteEpisodeFile: (path: string) => invoke<void>("delete_episode_file", { path }),
+  translationClearCache: () => invoke<number>("translation_clear_cache"),
+
+  /** Tira da lista os concluídos (arquivos ficam no disco). Devolve quantos saíram. */
+  p2pClearCompleted: () => invoke<number>("p2p_clear_completed"),
+
+  /** Torrents, nota MAL, DarkMahou e sinopse PT de um hub aberto pelo núcleo. */
+  onAnimeHubSources: (
+    handler: (payload: AnimeHubSourcesEvent) => void,
+  ): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen<AnimeHubSourcesEvent>("anime-hub-sources", (e) => handler(e.payload));
+  },
+
+  /** Disparado uma única vez por download realmente concluído nesta sessão. */
+  onP2pDownloadCompleted: (
+    handler: (payload: P2pDownloadCompletedEvent) => void,
+  ): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen<P2pDownloadCompletedEvent>("p2p-download-completed", (e) =>
+      handler(e.payload),
+    );
+  },
 
   onShortlinkProgress: (
     handler: (payload: ShortlinkProgressEvent) => void,

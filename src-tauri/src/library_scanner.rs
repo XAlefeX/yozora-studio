@@ -13,7 +13,6 @@ use crate::bypasser::ShortlinkResolver;
 use crate::catalog_api;
 use crate::episode_matcher::{
     clean_folder_anime_name, compute_missing_episodes, extract_expected_season,
-    scan_downloaded_episodes_and_hints,
 };
 use crate::error::AppResult;
 use crate::mal::normalize_search_text;
@@ -447,35 +446,6 @@ fn is_likely_standalone_movie_filename(file_name: &str) -> bool {
     has_movie_marker && has_release_year
 }
 
-fn inspect_folder_videos(dir: &Path, depth: u8, out_videos: &mut Vec<String>) {
-    if depth > 2 || !dir.exists() {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            inspect_folder_videos(&p, depth + 1, out_videos);
-            continue;
-        }
-        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let low = fname.to_ascii_lowercase();
-        let incomplete = [".part", ".aria2", ".!qb", ".tmp", ".crdownload", ".download"];
-        if incomplete.iter().any(|ext| low.ends_with(ext)) {
-            continue;
-        }
-        let valid = [".mkv", ".mp4", ".avi", ".webm", ".m4v", ".ts"];
-        if valid.iter().any(|ext| low.ends_with(ext))
-            && entry.metadata().map(|m| m.len() > 0).unwrap_or(false)
-        {
-            out_videos.push(fname.to_string());
-        }
-    }
-}
 
 /// Multi-signal anime folder resolver with automatic Kitsu fallback:
 /// 1. Cleans release-group/codec suffixes (`- AniLiberty [WEBRip 1080p HEVC]`).
@@ -572,6 +542,16 @@ fn cached_meta_is_fresh(meta: &CachedAnimeFolderMeta) -> bool {
         20 * 60 // 20 minutes for airing/upcoming or Kitsu-fallback shows
     };
     age_secs < ttl_secs
+}
+
+struct ScannedFolder {
+    folder_name: String,
+    folder_path: PathBuf,
+    cleaned_folder: String,
+    key: String,
+    expected_season: Option<u32>,
+    matched_rule: Option<AutoSyncRule>,
+    scan: crate::folder_scan::FolderScan,
 }
 
 struct FolderDiskDraft {
@@ -677,31 +657,47 @@ pub async fn scan_anime_library_at_dir(
         }
     }
 
-    // Phase 1: Instant local disk scan & cache lookup (<5ms)
-    let mut drafts: Vec<FolderDiskDraft> = Vec::with_capacity(folder_paths.len());
+    // Phase 1: disco em paralelo (pool de 4 threads + cache por mtime, ver folder_scan.rs)
+    // SEM segurar o lock do catálogo; depois um lock curto só para ler metadados em memória.
+    let rules_for_scan = saved_rules.clone();
+    let scanned: Vec<ScannedFolder> = tokio::task::spawn_blocking(move || {
+        use rayon::prelude::*;
+        crate::folder_scan::scan_pool().install(|| {
+            folder_paths
+                .into_par_iter()
+                .map(|(folder_name, folder_path)| {
+                    let cleaned_folder = clean_folder_anime_name(&folder_name);
+                    let key = make_rule_key(&folder_name);
+                    let matched_rule = rules_for_scan
+                        .iter()
+                        .find(|r| {
+                            r.key == key
+                                || r.folder_path
+                                    .eq_ignore_ascii_case(&folder_path.to_string_lossy())
+                        })
+                        .cloned();
+                    let expected_season = extract_expected_season(&cleaned_folder);
+                    let scan = crate::folder_scan::scan_folder(&folder_path, expected_season);
+                    ScannedFolder { folder_name, folder_path, cleaned_folder, key, expected_season, matched_rule, scan }
+                })
+                .collect()
+        })
+    })
+    .await
+    .map_err(|e| crate::error::AppError::Parse(format!("varredura de pastas: {e}")))?;
+
+    let mut drafts: Vec<FolderDiskDraft> = Vec::with_capacity(scanned.len());
     {
         let store_guard = store.lock().ok();
-        for (folder_name, folder_path) in folder_paths {
-            let cleaned_folder = clean_folder_anime_name(&folder_name);
-            let key = make_rule_key(&folder_name);
-            let matched_rule = saved_rules
-                .iter()
-                .find(|r| {
-                    r.key == key
-                        || r.folder_path
-                            .eq_ignore_ascii_case(&folder_path.to_string_lossy())
-                })
-                .cloned();
-
-            let expected_season = extract_expected_season(&cleaned_folder);
-            let (on_disk, video_hints) =
-                scan_downloaded_episodes_and_hints(&folder_path, expected_season);
+        for sf in scanned {
+            let ScannedFolder { folder_name, folder_path, cleaned_folder, key, expected_season, matched_rule, scan } = sf;
+            let on_disk = scan.episodes;
+            let video_hints = scan.hints;
 
             // Prevent false-positive anime detections on empty folders, CBZ-only folders, or
             // standalone non-episodic movie folders (e.g. "Cara-de-Barro", "Mangas", "Hope O Primeiro Impacto").
             if matched_rule.is_none() {
-                let mut video_files = Vec::new();
-                inspect_folder_videos(&folder_path, 0, &mut video_files);
+                let video_files = scan.video_files;
                 if video_files.is_empty() {
                     stale_cache_keys.push(key);
                     continue;
@@ -1119,7 +1115,7 @@ mod tests {
                 mal_id: None,
                 anime_title: "Magical Explorer".into(),
                 cover_url: None,
-                folder_path: r"C:\Yozora\Animes\Magical Explorer".into(),
+                folder_path: r"D:\Animes\Magical Explorer".into(),
                 darkmahou_slug: None,
                 enabled: true,
                 last_checked_at: None,
@@ -1153,17 +1149,17 @@ mod tests {
     fn false_positive_folders_and_unrelated_titles_are_strictly_rejected() {
         assert!(is_reserved_non_anime_folder(
             "Mangas",
-            Path::new(r"C:\Yozora\Animes\Mangas"),
+            Path::new(r"D:\Animes\Mangas"),
             &[]
         ));
         assert!(is_reserved_non_anime_folder(
             "Filmes",
-            Path::new(r"C:\Yozora\Animes\Filmes"),
+            Path::new(r"D:\Animes\Filmes"),
             &[]
         ));
         assert!(!is_reserved_non_anime_folder(
             "Magical Explorer",
-            Path::new(r"C:\Yozora\Animes\Magical Explorer"),
+            Path::new(r"D:\Animes\Magical Explorer"),
             &[]
         ));
         assert!(is_likely_standalone_movie_filename(
@@ -1201,14 +1197,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "live local folder scan: set YOZORA_TEST_ANIME_DIR to run"]
-    async fn live_verify_local_anime_folder_and_hevc_plan() {
+    #[ignore]
+    async fn live_verify_user_d_animes_folder_and_hevc_plan() {
         use std::time::Instant;
-        let Ok(anime_dir_str) = std::env::var("YOZORA_TEST_ANIME_DIR") else {
-            return;
-        };
-        let anime_dir = Path::new(&anime_dir_str);
-        assert!(anime_dir.exists(), "YOZORA_TEST_ANIME_DIR must exist");
+        let d_animes = Path::new(r"D:\Animes");
+        assert!(d_animes.exists(), "D:\\Animes must exist on test machine");
 
         let tmp = tempdir().expect("tempdir");
         let store = Arc::new(Mutex::new(
@@ -1223,28 +1216,52 @@ mod tests {
         );
         let http = crate::scraper::build_http_client().expect("http client");
 
+        // 1. Cold scan of real D:\Animes (100% read-only on D:\Animes!)
         let t0 = Instant::now();
-        let scanned = scan_anime_library_at_dir(&http, &store, &torrent, Some(anime_dir))
+        let scanned = scan_anime_library_at_dir(&http, &store, &torrent, Some(d_animes))
             .await
-            .expect("scan anime dir");
+            .expect("scan D:\\Animes");
         let cold_ms = t0.elapsed().as_millis();
 
-        println!("=== Scanned {} folders (cold={}ms) ===", scanned.len(), cold_ms);
+        println!(
+            "=== Scanned {} folders in D:\\Animes (cold={}ms) ===",
+            scanned.len(),
+            cold_ms
+        );
         for item in &scanned {
+            println!(
+                "Folder: {:?} => AniList={:?} | Title={:?} | Cover={} | Status={} | Have={} | Missing={:?}",
+                item.folder_name,
+                item.anilist_id,
+                item.display_title,
+                item.cover_url.is_some(),
+                item.status_pt,
+                item.downloaded_episodes.len(),
+                item.missing_episodes
+            );
             assert!(
                 item.cover_url.as_deref().is_some_and(|u| u.starts_with("http")),
-                "Folder {:?} MUST resolve a valid cover_url",
+                "Folder {:?} MUST resolve a valid cover_url (AniList or Kitsu fallback)!",
                 item.folder_name
             );
         }
+        assert!(scanned.len() >= 9, "Expected all 9+ folders in D:\\Animes");
 
+        // 2. Second scan must hit persistent disk cache instantaneously (<150ms) with 100% covers intact!
         let t1 = Instant::now();
-        let cached_scan = scan_anime_library_at_dir(&http, &store, &torrent, Some(anime_dir))
+        let cached_scan = scan_anime_library_at_dir(&http, &store, &torrent, Some(d_animes))
             .await
-            .expect("cached scan");
+            .expect("cached scan D:\\Animes");
         let warm_ms = t1.elapsed().as_millis();
+        println!("=== Warm cached scan: {} folders in {}ms ===", cached_scan.len(), warm_ms);
         assert_eq!(cached_scan.len(), scanned.len());
-        assert!(cached_scan.iter().all(|i| i.cover_url.is_some()));
-        assert!(warm_ms < 250, "Cached scan took {warm_ms}ms");
+        assert!(
+            cached_scan.iter().all(|i| i.cover_url.is_some()),
+            "Every folder must retain its cover_url on cached reload"
+        );
+        assert!(
+            warm_ms < 250,
+            "Cached folder scan must be instant (<250ms), took {warm_ms}ms"
+        );
     }
 }

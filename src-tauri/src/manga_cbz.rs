@@ -106,6 +106,16 @@ impl MangaCbzManager {
         false
     }
 
+    /// Cancela (se rodando) e tira o job da lista. Devolve a lista atualizada.
+    pub fn remove_job(&self, job_id: &str) -> Vec<CbzDownloadJob> {
+        self.cancel_job(job_id);
+        if let Ok(mut guard) = self.jobs.lock() {
+            guard.retain(|j| j.job_id != job_id);
+            return guard.clone();
+        }
+        Vec::new()
+    }
+
     pub fn clear_finished(&self) -> Vec<CbzDownloadJob> {
         if let Ok(mut guard) = self.jobs.lock() {
             guard.retain(|j| j.state == "downloading");

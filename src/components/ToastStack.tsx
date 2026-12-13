@@ -1,5 +1,7 @@
+import { useRef } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
+import { useOverVideo } from "../lib/overVideo";
 
 export interface ToastItem {
   id: string;
@@ -11,13 +13,20 @@ export interface ToastItem {
 interface ToastStackProps {
   toasts: ToastItem[];
   onDismiss: (id: string) => void;
+  /** Player aberto: os toasts sobem para o topo e viram recorte sobre o vídeo. */
+  overVideo?: boolean;
 }
 
-export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
+export function ToastStack({ toasts, onDismiss, overVideo = false }: ToastStackProps) {
+  const ref = useRef<HTMLDivElement>(null);
+  useOverVideo(ref, overVideo && toasts.length > 0);
   return (
     <div
+      ref={ref}
       aria-live="polite"
-      className="pointer-events-none fixed right-5 bottom-5 z-50 flex w-88 max-w-[calc(100vw-2rem)] flex-col gap-2"
+      className={`pointer-events-none fixed right-5 flex w-88 max-w-[calc(100vw-2rem)] flex-col gap-2 ${
+        overVideo ? "top-20 z-[200]" : "bottom-5 z-50"
+      }`}
     >
       <AnimatePresence>
         {toasts.map((toast) => {

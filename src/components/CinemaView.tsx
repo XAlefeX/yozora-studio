@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   CalendarClock,
@@ -57,6 +57,8 @@ interface CinemaViewProps {
   onHoverItem?: (item: CinemaMediaItem) => void;
   onOpenExternal: (url: string) => void;
   livingCovers?: boolean;
+  /** Entre o destaque e os feeds (ex.: "Continuar assistindo" de filmes e séries). */
+  continueSlot?: ReactNode;
 }
 
 export function CinemaView({
@@ -81,6 +83,7 @@ export function CinemaView({
   onHoverItem,
   onOpenExternal,
   livingCovers = false,
+  continueSlot,
 }: CinemaViewProps) {
   const t = uiCopy(lang);
   const [heroIdx, setHeroIdx] = useState(0);
@@ -381,6 +384,8 @@ export function CinemaView({
           )}
         </section>
       )}
+
+      {!searchActive && continueSlot}
 
       {/* Cinema Feed & Genre Bar */}
       <section className="yozora-stage space-y-4 rounded-2xl border border-[#F59E0B]/15 p-4 sm:p-5">

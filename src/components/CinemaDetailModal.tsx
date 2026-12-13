@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  PlayCircle,
   AlertTriangle,
   ArrowDownToLine,
   Award,
@@ -36,6 +37,9 @@ import type {
   SeriesFolderStatus,
   UpsertEntryInput,
 } from "../types/anime";
+import type { PlayerLaunch } from "../types/player";
+import { PackPicker } from "./player/PackPicker";
+import { isMultiSeason, packEpisodeLabel } from "../lib/pack";
 import { MediaLibraryControls } from "./MediaLibraryControls";
 
 interface CinemaDetailModalProps {
@@ -77,6 +81,8 @@ interface CinemaDetailModalProps {
     season: number | null,
     episode: number | null,
   ) => Promise<void>;
+  /** Abre o player embutido (stream do torrent). */
+  onWatch?: (launch: PlayerLaunch) => void;
   onDownloadSubtitleOnly: (
     media: CinemaMediaItem,
     season: number | null,
@@ -126,6 +132,7 @@ export function CinemaDetailModal({
   onLibraryEntryUpdated,
   onLibraryEntryRemoved,
   onCreateList,
+  onWatch,
 }: CinemaDetailModalProps) {
   const t = uiCopy(lang);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -133,6 +140,8 @@ export function CinemaDetailModal({
   const [hideCam, setHideCam] = useState(false);
   const [autoSubtitle, setAutoSubtitle] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
+  /** Pacote de temporada esperando a escolha do episódio. */
+  const [packPick, setPackPick] = useState<{ item: CinemaTorrentItem; season: number | null; willGrabSub: boolean } | null>(null);
   const [busySub, setBusySub] = useState(false);
 
   const media = meta?.media ?? previewItem;
@@ -196,6 +205,40 @@ export function CinemaDetailModal({
     : media.synopsis;
 
   const isSeries = media.mediaType === "series";
+  // Pedido do player para um torrent de filme/série (episódio avulso ou escolhido no pacote).
+  const cinemaLaunch = (
+    item: CinemaTorrentItem,
+    season: number | null,
+    ep: number | null,
+    fileId: number | null,
+    grabSub: boolean,
+  ): PlayerLaunch => ({
+    source: { kind: "magnet", magnet: item.magnetUri ?? "", episode: ep, fileId },
+    title: media.titlePt,
+    subtitle: isSeries
+      ? `${lang === "en" ? "S" : "T"}${season ?? "?"} · E${ep ?? "?"}`
+      : media.year
+        ? String(media.year)
+        : null,
+    coverUrl: media.posterUrl,
+    progressKey: isSeries
+      ? `series:${media.imdbId}${ep == null && fileId != null ? `:file:${fileId}` : `:s${season}:e${ep}`}`
+      : `movie:${media.imdbId}`,
+    episode: ep,
+    category: isSeries ? "series" : "movie",
+    groupKey: `${isSeries ? "series" : "movie"}:${media.imdbId}`,
+    subtitleTrack: grabSub
+      ? {
+          imdbId: media.imdbId,
+          mediaType: media.mediaType,
+          title: media.titlePt,
+          season,
+          episode: ep,
+          releaseHint: item.title,
+          lang: lang === "en" ? "en" : "pt-BR",
+        }
+      : null,
+  });
   const isUnreleased = Boolean(meta?.isUnreleased || media.isUnreleased);
   const isBusyAny = loadingMeta || loadingTorrents;
   const seriesSeasons =
@@ -1194,6 +1237,25 @@ export function CinemaDetailModal({
                               </div>
                             </div>
 
+                            {onWatch && item.magnetUri && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const ep = isSeries ? (dlEpisode ?? item.detectedEpisode ?? null) : null;
+                                  const season = isSeries ? (dlSeason ?? item.detectedSeason ?? null) : null;
+                                  // Série sem número de episódio = pacote da temporada: escolher na lista.
+                                  if (isSeries && ep == null) {
+                                    setPackPick({ item, season, willGrabSub });
+                                    return;
+                                  }
+                                  onWatch(cinemaLaunch(item, season, ep, null, willGrabSub));
+                                }}
+                                className="cinema-btn-gold h-9 shrink-0 px-3.5 text-xs"
+                              >
+                                <PlayCircle className="h-3.5 w-3.5" />
+                                <span>{lang === "en" ? "Watch" : "Assistir"}</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               disabled={isBusy}
@@ -1322,6 +1384,22 @@ export function CinemaDetailModal({
             </div>
           </motion.div>
         </motion.div>
+      )}
+      {open && packPick && packPick.item.magnetUri && (
+        <PackPicker
+          key="pack-picker"
+          lang={lang}
+          title={media.titlePt}
+          load={() => api.streamPackList(packPick.item.magnetUri ?? "")}
+          sameTorrent={(src) => src.kind === "magnet" && src.magnet === packPick.item.magnetUri}
+          onPick={(ep, list) => {
+            const { item, season, willGrabSub } = packPick;
+            setPackPick(null);
+            const launch = cinemaLaunch(item, ep.season ?? season, ep.extra ? null : ep.episode, ep.fileId, willGrabSub);
+            onWatch?.({ ...launch, subtitle: packEpisodeLabel(ep, lang !== "en", isMultiSeason(list)) });
+          }}
+          onClose={() => setPackPick(null)}
+        />
       )}
     </AnimatePresence>
   );

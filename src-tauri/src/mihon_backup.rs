@@ -434,15 +434,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_mihon_tachibk_backup_when_env_sample_is_set() {
-        let Ok(sample_str) = std::env::var("YOZORA_TEST_TACHIBK") else {
-            return;
-        };
-        let sample = Path::new(&sample_str);
+    fn parses_real_user_mihon_tachibk_backup_if_present() {
+        let sample = Path::new(r"e:\Projeto Darkmaou\app.mihon_2026-12-06_20-32.tachibk");
         if !sample.exists() {
             return;
         }
-        let parsed = parse_mihon_tachibk_file(sample).expect("parse .tachibk");
-        assert!(parsed.total_mangas > 0);
+        let t0 = std::time::Instant::now();
+        let parsed = parse_mihon_tachibk_file(sample).expect("parse real .tachibk");
+        let ms = t0.elapsed().as_millis();
+        println!(
+            "MIHON BACKUP DECODED in {ms}ms: total={} | favs={} | cats={} | chs={} | read={}",
+            parsed.total_mangas,
+            parsed.favorited_mangas,
+            parsed.categories.len(),
+            parsed.total_chapters,
+            parsed.total_read_chapters
+        );
+        assert_eq!(parsed.total_mangas, 2442);
+        assert_eq!(parsed.favorited_mangas, 802);
+        assert_eq!(parsed.categories.len(), 3);
+        let solo = parsed
+            .mangas
+            .iter()
+            .find(|m| m.title == "Solo Leveling")
+            .expect("Solo Leveling in backup");
+        assert!(solo.favorite);
+        assert_eq!(solo.read_chapters_count, 206);
+        assert_eq!(solo.remaining_chapters, 0);
+        let damn = parsed
+            .mangas
+            .iter()
+            .find(|m| m.title == "Damn Reincarnation")
+            .expect("Damn Reincarnation in backup");
+        assert_eq!(damn.read_chapters_count, 51);
+        assert_eq!(damn.remaining_chapters, 30);
+        assert!(damn.categories.contains(&"English".to_string()));
     }
 }

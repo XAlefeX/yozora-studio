@@ -3,23 +3,21 @@ import {
   BookOpen,
   CalendarClock,
   CheckCircle2,
+  EyeOff,
+  ListX,
+  Trash2,
   Film,
   FolderCheck,
   FolderDown,
   FolderOpen,
-  HardDriveDownload,
   Loader2,
-  Magnet,
-  Pause,
-  Play,
-  Plus,
   RefreshCw,
   Square,
-  Trash2,
   Tv,
-  Users,
 } from "lucide-react";
 import { uiCopy, type AppLanguage } from "../lib/i18n";
+import { TorrentQueueSection } from "./downloads/TorrentQueueSection";
+import { useConfirm } from "./ConfirmDialog";
 import { formatBytes, formatSpeed, toCachedCoverUrl } from "../lib/tauri";
 import type {
   CbzDownloadJob,
@@ -112,6 +110,12 @@ interface DownloadsViewProps {
   onResume: (id: number) => void;
   onRemove: (id: number, deleteFiles: boolean) => void;
   onOpenFolder: (path: string) => void;
+  onClearCompleted: () => void;
+  onWatchTorrent?: (item: P2pDownloadItem) => void;
+  onRemoveCbzJob: (jobId: string) => void;
+  onDeleteOfflineManga: (folder: OfflineMangaFolder) => Promise<void>;
+  onDeleteAnimeFolder: (folder: LocalLibraryFolderItem) => Promise<void>;
+  onStopTrackingSeries: (series: SeriesFolderStatus) => Promise<void>;
 }
 
 export function DownloadsView({
@@ -140,67 +144,31 @@ export function DownloadsView({
   onResume,
   onRemove,
   onOpenFolder,
+  onClearCompleted,
+  onWatchTorrent,
+  onRemoveCbzJob,
+  onDeleteOfflineManga,
+  onDeleteAnimeFolder,
+  onStopTrackingSeries,
 }: DownloadsViewProps) {
+  const { ask, dialog } = useConfirm();
+  const pt = lang === "pt-BR";
+  const confirmThen = async (
+    title: string,
+    message: string,
+    confirmLabel: string,
+    action: () => Promise<void>,
+  ) => {
+    if (await ask({ title, message, confirmLabel, cancelLabel: pt ? "Cancelar" : "Cancel", danger: true })) {
+      await action();
+    }
+  };
   const t = uiCopy(lang);
-  const [magnetInput, setMagnetInput] = useState("");
-  const [titleInput, setTitleInput] = useState("");
-  const [adding, setAdding] = useState(false);
-
   const items = snapshot?.items ?? [];
-
-  const statusBadge = (
-    item: P2pDownloadItem,
-  ): { label: string; classes: string } => {
-    switch (item.state) {
-      case "completed":
-        return {
-          label: t.completedBadge,
-          classes: "bg-[#10B981]/20 text-[#6EE7B7]",
-        };
-      case "queued":
-        return {
-          label: t.queuePositionBadge(item.queuePosition ?? 1),
-          classes: "bg-[#38BDF8]/20 text-[#7DD3FC]",
-        };
-      case "paused":
-        return {
-          label: t.pausedBadge,
-          classes: "bg-white/10 text-[#C5CBE0]",
-        };
-      case "error":
-        return {
-          label: t.errorBadge,
-          classes: "bg-[#FF2E63]/25 text-[#FF9EB5]",
-        };
-      case "initializing":
-        return {
-          label: t.connectingPeersBadge,
-          classes: "bg-[#FBBF24]/20 text-[#FDE68A]",
-        };
-      default:
-        return {
-          label: t.downloadingSingleBadge,
-          classes: "bg-[#FF2E63] text-white",
-        };
-    }
-  };
-
-  const handleManualSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const m = magnetInput.trim();
-    if (!m) return;
-    setAdding(true);
-    try {
-      await onAddManualMagnet(m, titleInput.trim() || "Anime Download");
-      setMagnetInput("");
-      setTitleInput("");
-    } finally {
-      setAdding(false);
-    }
-  };
 
   return (
     <div className="space-y-6">
+      {dialog}
       {/* Header & Folder Controls */}
       <div className="yozora-stage flex flex-col justify-between gap-4 rounded-2xl p-6 lg:flex-row lg:items-center">
         <div>
@@ -274,6 +242,19 @@ export function DownloadsView({
           </button>
         </div>
       </div>
+
+      {/* Fila & Concluídos (mais recentes primeiro) */}
+      <TorrentQueueSection
+        lang={lang}
+        items={items}
+        onPause={onPause}
+        onResume={onResume}
+        onRemove={onRemove}
+        onOpenFolder={onOpenFolder}
+        onClearCompleted={onClearCompleted}
+        onAddManualMagnet={onAddManualMagnet}
+        onWatch={onWatchTorrent}
+      />
 
       {/* Active Dedicated Folders Summary Strip */}
       <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
@@ -430,6 +411,16 @@ export function DownloadsView({
                       <FolderOpen className="h-3.5 w-3.5" />
                       <span>{t.openFolderBtn}</span>
                     </button>
+                    {job.state !== "downloading" && (
+                      <button
+                        type="button"
+                        title={pt ? "Remover da lista (os arquivos ficam)" : "Remove from list (files stay)"}
+                        onClick={() => onRemoveCbzJob(job.jobId)}
+                        className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/[0.06] text-[#C5CBE0] hover:bg-white/15"
+                      >
+                        <ListX className="h-4 w-4" />
+                      </button>
+                    )}
                   </div>
                 </div>
               );
@@ -517,6 +508,23 @@ export function DownloadsView({
                       className="anime-btn-ghost h-8 px-2.5 text-[11.5px]"
                     >
                       <FolderOpen className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      title={pt ? "Apagar pasta (Lixeira)" : "Delete folder (Recycle Bin)"}
+                      onClick={() =>
+                        void confirmThen(
+                          pt ? "Apagar este mangá offline?" : "Delete this offline manga?",
+                          pt
+                            ? `"${mf.mangaTitle}" (${mf.chapterCount} capítulos) vai para a Lixeira do Windows.`
+                            : `"${mf.mangaTitle}" (${mf.chapterCount} chapters) goes to the Windows Recycle Bin.`,
+                          pt ? "Mover para a Lixeira" : "Move to Recycle Bin",
+                          () => onDeleteOfflineManga(mf),
+                        )
+                      }
+                      className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/[0.06] text-[#C5CBE0] hover:bg-[#FF2E63] hover:text-white"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 </div>
@@ -629,6 +637,23 @@ export function DownloadsView({
                         className="anime-btn-ghost h-8 px-2.5 text-[11.5px]"
                       >
                         <FolderOpen className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        title={pt ? "Apagar pasta (Lixeira)" : "Delete folder (Recycle Bin)"}
+                        onClick={() =>
+                          void confirmThen(
+                            pt ? "Apagar a pasta deste anime?" : "Delete this anime's folder?",
+                            pt
+                              ? `"${folder.displayTitle}" e os episódios baixados vão para a Lixeira do Windows. O download automático dele é desligado.`
+                              : `"${folder.displayTitle}" and its episodes go to the Windows Recycle Bin. Its auto-download is turned off.`,
+                            pt ? "Mover para a Lixeira" : "Move to Recycle Bin",
+                            () => onDeleteAnimeFolder(folder),
+                          )
+                        }
+                        className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/[0.06] text-[#C5CBE0] hover:bg-[#FF2E63] hover:text-white"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
                       </button>
                     </div>
                   </div>
@@ -754,6 +779,23 @@ export function DownloadsView({
                           <span>{t.openFolderBtn}</span>
                         </button>
                       )}
+                      <button
+                        type="button"
+                        title={pt ? "Parar de acompanhar (os arquivos ficam)" : "Stop tracking (files stay)"}
+                        onClick={() =>
+                          void confirmThen(
+                            pt ? "Parar de acompanhar esta série?" : "Stop tracking this series?",
+                            pt
+                              ? `"${series.title}" sai da lista e não baixa mais episódios novos. Os arquivos continuam na pasta.`
+                              : `"${series.title}" leaves the list and stops downloading new episodes. Files stay in the folder.`,
+                            pt ? "Parar de acompanhar" : "Stop tracking",
+                            () => onStopTrackingSeries(series),
+                          )
+                        }
+                        className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/[0.06] text-[#C5CBE0] hover:bg-white/15"
+                      >
+                        <EyeOff className="h-3.5 w-3.5" />
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -763,174 +805,6 @@ export function DownloadsView({
         )}
       </section>
 
-      {/* Quick Magnet Input */}
-      <form
-        onSubmit={handleManualSubmit}
-        className="yozora-stage flex flex-col gap-3 rounded-2xl p-4 sm:flex-row"
-      >
-        <div className="relative flex-1">
-          <Magnet className="pointer-events-none absolute top-1/2 left-3.5 z-10 h-4 w-4 -translate-y-1/2 text-[#9DA6C2]" />
-          <input
-            type="text"
-            value={magnetInput}
-            onChange={(e) => setMagnetInput(e.target.value)}
-            placeholder={
-              lang === "pt-BR"
-                ? "Colar link magnet:?xt=... ou URL .torrent..."
-                : "Paste magnet:?xt=... link or .torrent URL..."
-            }
-            className="h-10 w-full rounded-xl border border-white/15 bg-[#090D1A]/80 pr-3 pl-10 text-xs text-white placeholder-[#858EA8]"
-          />
-        </div>
-        <input
-          type="text"
-          value={titleInput}
-          onChange={(e) => setTitleInput(e.target.value)}
-          placeholder={
-            lang === "pt-BR"
-              ? "Nome da pasta do anime (opcional)"
-              : "Anime folder name (optional)"
-          }
-          className="h-10 rounded-xl border border-white/15 bg-[#090D1A]/80 px-3.5 text-xs text-white placeholder-[#858EA8] sm:w-64"
-        />
-        <button
-          type="submit"
-          disabled={adding || !magnetInput.trim()}
-          className="anime-btn-crimson h-10 px-5 text-xs"
-        >
-          <Plus className="h-4 w-4" />
-          <span>{lang === "pt-BR" ? "Enfileirar" : "Enqueue"}</span>
-        </button>
-      </form>
-
-      {/* Strict 1-at-a-Time Sequential Queue */}
-      {items.length === 0 ? (
-        <div className="yozora-stage flex flex-col items-center justify-center gap-3 rounded-2xl px-6 py-14 text-center">
-          <HardDriveDownload
-            className="h-10 w-10 text-[#FF6B8B]"
-            strokeWidth={1.6}
-          />
-          <h2 className="font-display text-lg font-bold text-white">
-            {t.emptyQueueTitle}
-          </h2>
-          <p className="max-w-md text-sm text-[#9DA6C2]">{t.emptyQueueDesc}</p>
-        </div>
-      ) : (
-        <div className="space-y-3">
-          {items.map((item) => {
-            const st = statusBadge(item);
-            const pct = Math.min(Math.max(item.progressPercent, 0), 100);
-            return (
-              <div
-                key={item.id}
-                className="yozora-stage flex flex-col gap-4 rounded-2xl p-4 sm:flex-row sm:items-center"
-              >
-                {item.coverUrl && (
-                  <img
-                    src={item.coverUrl}
-                    alt={item.animeTitle}
-                    className="hidden h-22 w-16 shrink-0 rounded-lg object-cover sm:block"
-                  />
-                )}
-
-                <div className="min-w-0 flex-1 space-y-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span
-                      className={`rounded px-2 py-0.5 text-[11px] font-semibold ${st.classes}`}
-                    >
-                      {st.label}
-                    </span>
-                    <span className="font-display text-sm font-bold text-white">
-                      {item.animeTitle}
-                    </span>
-                    {item.episodeLabel && (
-                      <span className="text-xs text-[#9DA6C2]">
-                        · {item.episodeLabel}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="truncate font-mono text-[11px] text-[#9DA6C2]">
-                    {item.name}
-                  </div>
-
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
-                    <div
-                      className="h-full origin-left rounded-full bg-[#FF2E63] transition-transform duration-300"
-                      style={{ transform: `scaleX(${pct / 100})` }}
-                    />
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-4 font-mono text-[11px] text-[#C5CBE0]">
-                    <span>
-                      {pct.toFixed(1)}% ({formatBytes(item.progressBytes)} /{" "}
-                      {formatBytes(item.totalBytes)})
-                    </span>
-                    {item.downloadSpeedBps > 0 && (
-                      <span className="text-[#6EE7B7]">
-                        ↓ {formatSpeed(item.downloadSpeedBps)}
-                      </span>
-                    )}
-                    <span className="inline-flex items-center gap-1">
-                      <Users className="h-3 w-3" />
-                      {item.peersConnected} peers
-                    </span>
-                    {item.state === "downloading" && item.etaLabel && (
-                      <span>ETA: {item.etaLabel}</span>
-                    )}
-                  </div>
-
-                  {item.errorMessage && (
-                    <div className="text-xs text-[#FF9EB5]">
-                      {item.errorMessage}
-                    </div>
-                  )}
-                </div>
-
-                {/* Controls */}
-                <div className="flex shrink-0 items-center gap-2">
-                  {item.state === "paused" || item.state === "queued" ? (
-                    <button
-                      type="button"
-                      onClick={() => onResume(item.id)}
-                      className="anime-btn-crimson h-9 px-3 text-xs"
-                    >
-                      <Play className="h-3.5 w-3.5" />
-                      <span>{t.downloadNowBtn}</span>
-                    </button>
-                  ) : item.state !== "completed" ? (
-                    <button
-                      type="button"
-                      onClick={() => onPause(item.id)}
-                      className="anime-btn-ghost h-9 px-3 text-xs"
-                    >
-                      <Pause className="h-3.5 w-3.5" />
-                      <span>{t.pauseBtn}</span>
-                    </button>
-                  ) : null}
-
-                  <button
-                    type="button"
-                    onClick={() => onOpenFolder(item.outputFolder)}
-                    className="anime-btn-ghost h-9 px-3 text-xs"
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" />
-                    <span>{t.openFolderBtn}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => onRemove(item.id, false)}
-                    className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/[0.06] text-[#C5CBE0] hover:bg-[#FF2E63] hover:text-white"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
     </div>
   );
 }

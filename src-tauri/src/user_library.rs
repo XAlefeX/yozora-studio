@@ -64,6 +64,13 @@ pub struct LibrarySettings {
     pub translator_api_key: Option<String>,
     pub translator_endpoint: Option<String>,
     pub translator_model: Option<String>,
+    /// "lens" (Google Lens, padrão) ou "local" (OCR offline `ocrs`).
+    #[serde(default = "default_ocr_engine")]
+    pub ocr_engine: String,
+}
+
+fn default_ocr_engine() -> String {
+    "lens".to_string()
 }
 
 impl Default for LibrarySettings {
@@ -76,6 +83,7 @@ impl Default for LibrarySettings {
             translator_api_key: None,
             translator_endpoint: None,
             translator_model: None,
+            ocr_engine: default_ocr_engine(),
         }
     }
 }
@@ -1258,13 +1266,16 @@ mod tests {
         assert_eq!(e100.completed_units.len(), 100);
         assert_eq!(e100.last_unit_number, Some(100.0));
 
-        // Optionally test importing a local Mihon `.tachibk` backup when YOZORA_TEST_TACHIBK is set
-        if let Ok(sample_str) = std::env::var("YOZORA_TEST_TACHIBK") {
-            let sample = Path::new(&sample_str);
-            if sample.exists() {
-                let report = store.import_mihon_file(sample, true).expect("import mihon");
-                assert!(report.imported_count > 0);
-            }
+        // Import real user Mihon backup if present and verify speed & size!
+        let sample = Path::new(r"e:\Projeto Darkmaou\app.mihon_2026-12-06_20-32.tachibk");
+        if sample.exists() {
+            let report = store.import_mihon_file(sample, true).expect("import mihon");
+            println!(
+                "IMPORTED MIHON FAVS: imported={} | cats={} | read_chs={}",
+                report.imported_count, report.categories_created, report.total_read_chapters_imported
+            );
+            assert!(report.imported_count >= 750);
+            assert_eq!(report.categories_created, 3);
         }
 
         // Reload compressed store from disk

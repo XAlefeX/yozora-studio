@@ -206,6 +206,45 @@ async fn request_neural_translation(
     }
 }
 
+/// Igual a `translate_text_cached`, mas detecta o idioma de origem (japonês,
+/// coreano, chinês…). Usado pelo tradutor de mangá com OCR do Lens.
+pub async fn translate_text_cached_auto(
+    client: &Client,
+    store: &Arc<Mutex<CatalogStore>>,
+    raw_text: &str,
+    target_lang: &str,
+) -> String {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let tl = if target_lang.to_ascii_lowercase().starts_with("en") { "en" } else { "pt-BR" };
+    let key = format!("auto:{}", build_cache_key(tl, trimmed));
+    if let Ok(guard) = store.lock()
+        && let Some(cached) = guard.get_translation(&key)
+    {
+        return cached;
+    }
+    if let Some(translated) = request_neural_translation(client, trimmed, "auto", tl).await {
+        if let Ok(mut guard) = store.lock() {
+            guard.save_translations(vec![(key, translated.clone())]);
+        }
+        return translated;
+    }
+    trimmed.to_string()
+}
+
+/// Só consulta o cache de traduções (sem rede). Usado para responder rápido.
+pub fn cached_translation(store: &Arc<Mutex<CatalogStore>>, raw_text: &str, target_lang: &str) -> Option<String> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let norm_lang = if target_lang.to_ascii_lowercase().starts_with("en") { "en" } else { "pt-BR" };
+    let key = build_cache_key(norm_lang, trimmed);
+    store.lock().ok()?.get_translation(&key)
+}
+
 pub async fn translate_text_cached(
     client: &Client,
     store: &Arc<Mutex<CatalogStore>>,

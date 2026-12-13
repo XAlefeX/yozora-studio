@@ -32,6 +32,12 @@ pub struct TorrentCustomMeta {
     pub queue_order: u64,
     #[serde(default)]
     pub manually_paused: bool,
+    /// Quando o download terminou nesta instalação (RFC 3339). None = desconhecido.
+    #[serde(default)]
+    pub completed_at: Option<String>,
+    /// Já tocou som/notificação para esta conclusão (ou estava pronto ao abrir o app).
+    #[serde(default)]
+    pub notified: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +65,7 @@ pub struct P2pDownloadItem {
     pub error_message: Option<String>,
     pub added_at: String,
     pub finished: bool,
+    pub completed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,7 +131,7 @@ pub fn resolve_anime_subfolder(root_dir: &Path, anime_title: &str) -> AppResult<
     Ok(target)
 }
 
-/// Checks if `root_dir` (e.g. `Downloads/Yozora`) already contains a subfolder for this anime
+/// Checks if `root_dir` (e.g. `D:\Animes`) already contains a subfolder for this anime
 /// even if the user downloaded it elsewhere with group suffixes like `- AniLiberty [WEB-DL 1080p HEVC]`.
 pub fn find_existing_matching_subfolder(root_dir: &Path, candidate_titles: &[String]) -> Option<PathBuf> {
     let entries = fs::read_dir(root_dir).ok()?;
@@ -205,6 +212,93 @@ pub fn compute_sequential_queue_state(
     (active_id, queued_positions)
 }
 
+/// Move os arquivos para a Lixeira e apaga as subpastas que ficaram vazias
+/// dentro de `root` (a pasta raiz nunca é removida).
+fn trash_files_and_empty_dirs(root: &Path, files: Vec<PathBuf>) -> AppResult<()> {
+    let existing: Vec<PathBuf> = files.into_iter().filter(|p| p.starts_with(root) && p.exists()).collect();
+    if existing.is_empty() {
+        return Ok(());
+    }
+    trash::delete_all(&existing).map_err(|e| AppError::Parse(format!("Lixeira: {e}")))?;
+    let mut dirs: Vec<PathBuf> = existing
+        .iter()
+        .flat_map(|p| p.ancestors().skip(1).take_while(|d| *d != root).map(Path::to_path_buf).collect::<Vec<_>>())
+        .collect();
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    dirs.dedup();
+    for d in dirs {
+        let _ = fs::remove_dir(&d); // só remove se estiver vazia
+    }
+    Ok(())
+}
+
+/// Detecta conclusões reais desta sessão. Só dispara para torrents que já foram
+/// vistos incompletos e ativos (não conta "initializing": arquivos já prontos que
+/// o librqbit só está conferindo ao abrir o app). Devolve os itens concluídos agora
+/// e se o `meta` mudou (para persistir).
+pub fn collect_new_completions(
+    meta: &mut HashMap<String, TorrentCustomMeta>,
+    observed_unfinished: &mut HashSet<String>,
+    items: &[P2pDownloadItem],
+    now: &str,
+) -> (Vec<P2pDownloadItem>, bool) {
+    let mut fired = Vec::new();
+    let mut changed = false;
+    for it in items {
+        if !it.finished {
+            if it.state != "initializing" {
+                observed_unfinished.insert(it.info_hash.clone());
+            }
+            continue;
+        }
+        let Some(m) = meta.get_mut(&it.info_hash) else { continue };
+        if m.notified {
+            continue;
+        }
+        m.notified = true;
+        changed = true;
+        if observed_unfinished.remove(&it.info_hash) {
+            m.completed_at = Some(now.to_string());
+            let mut done = it.clone();
+            done.completed_at = m.completed_at.clone();
+            fired.push(done);
+        }
+    }
+    (fired, changed)
+}
+
+/// Ordem da aba Downloads: ativos → fila (#1, #2…) → pausados → erros →
+/// concluídos do mais recente para o mais antigo (`completed_at`, senão `added_at`).
+pub fn sort_snapshot_items(items: &mut [P2pDownloadItem]) {
+    fn rank(state: &str) -> u8 {
+        match state {
+            "downloading" | "initializing" => 0,
+            "queued" => 1,
+            "paused" => 2,
+            "error" => 3,
+            _ => 4,
+        }
+    }
+    items.sort_by(|a, b| {
+        let (ra, rb) = (rank(&a.state), rank(&b.state));
+        ra.cmp(&rb)
+            .then_with(|| match ra {
+                0 => a.added_at.cmp(&b.added_at),
+                1 => a
+                    .queue_position
+                    .unwrap_or(usize::MAX)
+                    .cmp(&b.queue_position.unwrap_or(usize::MAX))
+                    .then_with(|| a.added_at.cmp(&b.added_at)),
+                _ => {
+                    let ka = a.completed_at.as_deref().unwrap_or(&a.added_at);
+                    let kb = b.completed_at.as_deref().unwrap_or(&b.added_at);
+                    kb.cmp(ka)
+                }
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 pub struct TorrentEngine {
     session_cell: OnceCell<Arc<Session>>,
     persistence_dir: PathBuf,
@@ -212,6 +306,10 @@ pub struct TorrentEngine {
     meta_path: PathBuf,
     meta_by_hash: Mutex<HashMap<String, TorrentCustomMeta>>,
     queue_seq: AtomicU64,
+    /// Torrents vistos incompletos e ativos nesta sessão (base para o som único).
+    observed_unfinished: Mutex<HashSet<String>>,
+    /// true enquanto o player toca um stream: a fila fica toda pausada.
+    hold_for_stream: std::sync::atomic::AtomicBool,
 }
 
 impl TorrentEngine {
@@ -243,6 +341,8 @@ impl TorrentEngine {
             meta_path,
             meta_by_hash: Mutex::new(meta_by_hash),
             queue_seq: AtomicU64::new(max_order + 1),
+            observed_unfinished: Mutex::new(HashSet::new()),
+            hold_for_stream: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -307,6 +407,97 @@ impl TorrentEngine {
 
     pub fn is_initialized(&self) -> bool {
         self.session_cell.initialized()
+    }
+
+    /// Liga a sessão P2P logo após abrir o app, para retomar downloads e listar
+    /// os concluídos sem esperar o usuário adicionar algo.
+    pub async fn warm_start(&self) -> AppResult<()> {
+        self.session().await?;
+        let _ = self.enforce_single_active_queue().await;
+        Ok(())
+    }
+
+    /// Segura (pausa) toda a fila enquanto o player toca um stream; `false` devolve
+    /// a fila ao normal (o próximo da fila volta a baixar).
+    pub async fn set_hold_for_stream(&self, on: bool) {
+        self.hold_for_stream.store(on, Ordering::SeqCst);
+        let _ = self.enforce_single_active_queue().await;
+    }
+
+    /// Pausa tudo que está baixando ou na fila (menu da bandeja).
+    pub async fn pause_all(&self) -> usize {
+        let Ok(snap) = self.snapshot().await else { return 0 };
+        let mut n = 0;
+        for it in snap.items.iter().filter(|i| matches!(i.state.as_str(), "downloading" | "initializing" | "queued")) {
+            if self.pause(it.id).await.is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Retoma os pausados (menu da bandeja).
+    pub async fn resume_all(&self) -> usize {
+        let Ok(snap) = self.snapshot().await else { return 0 };
+        let mut n = 0;
+        for it in snap.items.iter().filter(|i| i.state == "paused") {
+            if self.resume(it.id).await.is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    pub async fn handle_by_id(&self, id: usize) -> Option<Arc<ManagedTorrent>> {
+        self.session().await.ok()?.get(TorrentIdOrHash::Id(id))
+    }
+
+    /// Mesmo torrent em outra abertura do app (o id do librqbit pode mudar; o hash não).
+    pub async fn handle_by_hash(&self, info_hash: &str) -> Option<Arc<ManagedTorrent>> {
+        let sess = self.session().await.ok()?;
+        sess.with_torrents(|iter| {
+            for (_, h) in iter {
+                if format!("{:?}", h.info_hash()).trim_matches('"').eq_ignore_ascii_case(info_hash) {
+                    return Some(Arc::clone(h));
+                }
+            }
+            None
+        })
+    }
+
+    /// Conclusões reais desde o último snapshot (persiste `notified`/`completed_at`).
+    pub fn take_new_completions(&self, items: &[P2pDownloadItem]) -> Vec<P2pDownloadItem> {
+        let now = Utc::now().to_rfc3339();
+        let (fired, changed) = match (self.meta_by_hash.lock(), self.observed_unfinished.lock()) {
+            (Ok(mut meta), Ok(mut observed)) => collect_new_completions(&mut meta, &mut observed, items, &now),
+            _ => return Vec::new(),
+        };
+        if changed {
+            self.persist_meta();
+        }
+        fired
+    }
+
+    /// Tira da lista os torrents concluídos (os arquivos ficam no disco).
+    pub async fn clear_completed(&self) -> AppResult<usize> {
+        let sess = self.session().await?;
+        let done: Vec<(usize, String)> = sess.with_torrents(|iter| {
+            iter.filter(|(_, h)| h.stats().finished)
+                .map(|(id, h)| (id, format!("{:?}", h.info_hash()).trim_matches('"').to_ascii_lowercase()))
+                .collect()
+        });
+        for (id, _) in &done {
+            sess.delete(TorrentIdOrHash::Id(*id), false)
+                .await
+                .map_err(|e| AppError::Parse(e.to_string()))?;
+        }
+        if let Ok(mut guard) = self.meta_by_hash.lock() {
+            for (_, hash) in &done {
+                guard.remove(hash);
+            }
+        }
+        self.persist_meta();
+        Ok(done.len())
     }
 
     /// Returns episode numbers already queued/downloading/completed in TorrentEngine for a given anime folder.
@@ -381,11 +572,12 @@ impl TorrentEngine {
                 continue;
             }
 
-            if Some(id) == active_id {
+            let holding = self.hold_for_stream.load(Ordering::SeqCst);
+            if Some(id) == active_id && !holding {
                 if is_paused {
                     let _ = sess.unpause(&handle).await;
                 }
-            } else if queued_positions.contains_key(&id) && !is_paused {
+            } else if (queued_positions.contains_key(&id) || (holding && Some(id) == active_id)) && !is_paused {
                 let _ = sess.pause(&handle).await;
             }
         }
@@ -428,6 +620,22 @@ impl TorrentEngine {
         episode_number: Option<u32>,
         cover_url: Option<String>,
         anime_folder: PathBuf,
+    ) -> AppResult<P2pDownloadItem> {
+        self.add_download_into_folder_with(magnet_or_url, anime_title, episode_label, episode_number, cover_url, anime_folder, None)
+            .await
+    }
+
+    /// Igual a `add_download_into_folder`, podendo baixar só alguns arquivos do torrent.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_download_into_folder_with(
+        &self,
+        magnet_or_url: &str,
+        anime_title: &str,
+        episode_label: Option<String>,
+        episode_number: Option<u32>,
+        cover_url: Option<String>,
+        anime_folder: PathBuf,
+        only_files: Option<Vec<usize>>,
     ) -> AppResult<P2pDownloadItem> {
         let trimmed = magnet_or_url.trim();
         if trimmed.is_empty() {
@@ -489,6 +697,7 @@ impl TorrentEngine {
         let opts = AddTorrentOptions {
             paused: has_running,
             overwrite: true,
+            only_files,
             output_folder: Some(anime_folder_str.clone()),
             trackers: Some(
                 FAST_PUBLIC_TRACKERS
@@ -534,8 +743,13 @@ impl TorrentEngine {
             added_at: Utc::now().to_rfc3339(),
             queue_order: self.next_queue_order(),
             manually_paused: false,
+            completed_at: None,
+            notified: false,
         };
 
+        if let Ok(mut observed) = self.observed_unfinished.lock() {
+            observed.insert(hash_hex.clone());
+        }
         if let Ok(mut guard) = self.meta_by_hash.lock() {
             guard.insert(hash_hex, meta);
         }
@@ -652,20 +866,41 @@ impl TorrentEngine {
         Ok(())
     }
 
+    /// Remove o torrent. Com `delete_files`, os arquivos vão para a Lixeira do
+    /// Windows (nunca exclusão permanente) e as subpastas que ficarem vazias somem.
     pub async fn remove(&self, id: usize, delete_files: bool) -> AppResult<()> {
         let sess = self.session().await?;
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut root = PathBuf::new();
         if let Some(handle) = sess.get(TorrentIdOrHash::Id(id)) {
             let hash_hex = format!("{:?}", handle.info_hash())
                 .trim_matches('"')
                 .to_ascii_lowercase();
+            if delete_files {
+                root = handle.output_folder().to_path_buf();
+                files = handle
+                    .with_metadata(|m| {
+                        m.file_infos
+                            .iter()
+                            .filter(|fi| !fi.relative_filename.components().any(|c| matches!(c, std::path::Component::ParentDir)))
+                            .map(|fi| root.join(&fi.relative_filename))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
             if let Ok(mut guard) = self.meta_by_hash.lock() {
                 guard.remove(&hash_hex);
             }
             self.persist_meta();
         }
-        sess.delete(TorrentIdOrHash::Id(id), delete_files)
+        sess.delete(TorrentIdOrHash::Id(id), false)
             .await
             .map_err(|e| AppError::Parse(e.to_string()))?;
+        if delete_files && !files.is_empty() {
+            tokio::task::spawn_blocking(move || trash_files_and_empty_dirs(&root, files))
+                .await
+                .map_err(|e| AppError::Parse(e.to_string()))??;
+        }
         let _ = self.enforce_single_active_queue().await;
         Ok(())
     }
@@ -687,38 +922,11 @@ impl TorrentEngine {
         let qmap = self.enforce_single_active_queue().await;
         let sess = self.session().await?;
 
-        let mut items_with_order: Vec<(u64, P2pDownloadItem)> = sess.with_torrents(|iter| {
-            iter.map(|(id, h)| {
-                let hash_hex = format!("{:?}", h.info_hash())
-                    .trim_matches('"')
-                    .to_ascii_lowercase();
-                let order = self
-                    .meta_by_hash
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.get(&hash_hex).map(|m| m.queue_order))
-                    .unwrap_or(id as u64);
-                (order, self.map_handle_to_item(id, h, qmap.get(&id).copied()))
-            })
-            .collect()
+        let mut items: Vec<P2pDownloadItem> = sess.with_torrents(|iter| {
+            iter.map(|(id, h)| self.map_handle_to_item(id, h, qmap.get(&id).copied()))
+                .collect()
         });
-
-        // Sort: Active downloading first -> Queued in order (#1, #2, #3...) -> Paused -> Completed
-        items_with_order.sort_by(|(ord_a, a), (ord_b, b)| {
-            let rank = |st: &str| match st {
-                "downloading" | "initializing" => 0u8,
-                "queued" => 1u8,
-                "paused" => 2u8,
-                "error" => 3u8,
-                _ => 4u8,
-            };
-            rank(&a.state)
-                .cmp(&rank(&b.state))
-                .then_with(|| ord_a.cmp(ord_b))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-
-        let items: Vec<P2pDownloadItem> = items_with_order.into_iter().map(|(_, it)| it).collect();
+        sort_snapshot_items(&mut items);
         let active_count = items
             .iter()
             .filter(|i| i.state == "downloading" || i.state == "initializing")
@@ -836,6 +1044,7 @@ impl TorrentEngine {
             peers_seen,
             eta_label,
             error_message: stats.error,
+            completed_at: meta.as_ref().and_then(|m| m.completed_at.clone()),
             added_at: meta
                 .map(|m| m.added_at)
                 .unwrap_or_else(|| Utc::now().to_rfc3339()),
@@ -847,6 +1056,103 @@ impl TorrentEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NOW: &str = "2026-12-12T10:00:00+00:00";
+
+    fn meta_entry() -> TorrentCustomMeta {
+        TorrentCustomMeta {
+            anime_title: "Anime".into(),
+            episode_label: None,
+            episode_number: None,
+            cover_url: None,
+            target_folder: "D:/Animes/Anime".into(),
+            added_at: "2026-01-01T00:00:00+00:00".into(),
+            queue_order: 1,
+            manually_paused: false,
+            completed_at: None,
+            notified: false,
+        }
+    }
+
+    fn item(hash: &str, state: &str, added: &str, completed: Option<&str>, qpos: Option<usize>) -> P2pDownloadItem {
+        P2pDownloadItem {
+            id: 0,
+            info_hash: hash.into(),
+            name: hash.into(),
+            anime_title: "Anime".into(),
+            episode_label: None,
+            episode_number: None,
+            cover_url: None,
+            output_folder: String::new(),
+            state: state.into(),
+            queue_position: qpos,
+            progress_percent: 0.0,
+            progress_bytes: 0,
+            total_bytes: 0,
+            download_speed_bps: 0,
+            upload_speed_bps: 0,
+            peers_connected: 0,
+            peers_seen: 0,
+            eta_label: None,
+            error_message: None,
+            added_at: added.into(),
+            finished: state == "completed",
+            completed_at: completed.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn warm_start_marks_existing_completed_as_notified() {
+        let mut meta = HashMap::from([("aa".to_string(), meta_entry())]);
+        let mut observed = HashSet::new();
+        let items = [item("aa", "completed", NOW, None, None)];
+        let (fired, changed) = collect_new_completions(&mut meta, &mut observed, &items, NOW);
+        assert!(fired.is_empty(), "torrent já pronto ao abrir não pode tocar som");
+        assert!(changed);
+        assert!(meta["aa"].notified);
+        assert_eq!(meta["aa"].completed_at, None);
+    }
+
+    #[test]
+    fn take_new_completions_fires_once() {
+        let mut meta = HashMap::from([("bb".to_string(), meta_entry())]);
+        let mut observed = HashSet::new();
+        let downloading = [item("bb", "downloading", NOW, None, None)];
+        assert!(collect_new_completions(&mut meta, &mut observed, &downloading, NOW).0.is_empty());
+        let done = [item("bb", "completed", NOW, None, None)];
+        let (fired, _) = collect_new_completions(&mut meta, &mut observed, &done, NOW);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].completed_at.as_deref(), Some(NOW));
+        assert_eq!(meta["bb"].completed_at.as_deref(), Some(NOW));
+        let (again, changed) = collect_new_completions(&mut meta, &mut observed, &done, NOW);
+        assert!(again.is_empty() && !changed, "a mesma conclusão só toca uma vez");
+    }
+
+    #[test]
+    fn initializing_then_finished_does_not_fire() {
+        let mut meta = HashMap::from([("cc".to_string(), meta_entry())]);
+        let mut observed = HashSet::new();
+        collect_new_completions(&mut meta, &mut observed, &[item("cc", "initializing", NOW, None, None)], NOW);
+        let (fired, _) = collect_new_completions(&mut meta, &mut observed, &[item("cc", "completed", NOW, None, None)], NOW);
+        assert!(fired.is_empty(), "conferência de arquivos já baixados não é conclusão nova");
+    }
+
+    #[test]
+    fn snapshot_sort_puts_newest_completed_first() {
+        let mut items = vec![
+            item("c_old", "completed", "2025-12-01T00:00:00+00:00", Some("2026-01-01T00:00:00+00:00"), None),
+            item("q2", "queued", "2026-01-05T00:00:00+00:00", None, Some(2)),
+            item("c_new", "completed", "2025-12-02T00:00:00+00:00", Some("2026-02-01T00:00:00+00:00"), None),
+            item("err", "error", "2026-01-03T00:00:00+00:00", None, None),
+            item("q1", "queued", "2026-01-06T00:00:00+00:00", None, Some(1)),
+            item("c_legacy", "completed", "2026-03-01T00:00:00+00:00", None, None),
+            item("p", "paused", "2026-01-04T00:00:00+00:00", None, None),
+            item("dl", "downloading", "2026-01-02T00:00:00+00:00", None, None),
+        ];
+        sort_snapshot_items(&mut items);
+        let order: Vec<&str> = items.iter().map(|i| i.info_hash.as_str()).collect();
+        assert_eq!(order, ["dl", "q1", "q2", "p", "err", "c_legacy", "c_new", "c_old"]);
+    }
     use tempfile::tempdir;
 
     #[test]

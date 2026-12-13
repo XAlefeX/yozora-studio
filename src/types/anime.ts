@@ -155,6 +155,8 @@ export interface UnifiedAnimeHub {
   downloadedEpisodes: number[];
   missingEpisodes: number[];
   autoSyncEnabled: boolean;
+  /** true = só AniList + pasta local; o resto chega por `anime-hub-sources`. */
+  sourcesPending?: boolean;
 }
 
 export interface SeasonalAnime {
@@ -254,6 +256,17 @@ export interface P2pDownloadItem {
   errorMessage: string | null;
   addedAt: string;
   finished: boolean;
+  /** Quando terminou nesta instalação (RFC 3339); null = desconhecido. */
+  completedAt: string | null;
+}
+
+export interface AnimeHubSourcesEvent {
+  requestKey: string;
+  hub: UnifiedAnimeHub;
+}
+
+export interface P2pDownloadCompletedEvent {
+  items: P2pDownloadItem[];
 }
 
 export interface P2pSessionSnapshot {
@@ -724,7 +737,12 @@ export interface TranslatedSpeechBubble {
   bgHex: string;
   textHex: string;
   isDarkBox: boolean;
+  /** Apaga o texto original; desenhado em x/y/width/height. */
   patchDataUrl?: string | null;
+  /** Texto sobre o desenho: placa escura semitransparente no lugar do remendo. */
+  plate?: boolean;
+  /** Onde diagramar o português [x, y, largura, altura]; sem isso vale x/y/width/height. */
+  textRect?: [number, number, number, number] | null;
 }
 
 export interface MangaPageTranslationResult {
@@ -824,6 +842,8 @@ export interface LibrarySettings {
   translatorApiKey: string | null;
   translatorEndpoint: string | null;
   translatorModel: string | null;
+  /** "lens" (Google Lens, padrão) ou "local" (OCR offline). */
+  ocrEngine?: "lens" | "local" | string;
 }
 
 export interface LibraryStatsSummary {

@@ -20,7 +20,10 @@ import {
   Loader2,
   Moon,
   Music,
+  Languages,
+  MonitorCog,
   Palette,
+  PlayCircle,
   Play,
   Plus,
   RefreshCw,
@@ -67,6 +70,9 @@ import type {
   MobileSyncStatus,
   NavSection,
 } from "../types/anime";
+import { PlayerSettingsTab } from "./settings/PlayerSettingsTab";
+import { SystemSettingsTab } from "./settings/SystemSettingsTab";
+import { TranslationSettingsTab } from "./settings/TranslationSettingsTab";
 
 export type SettingsTabId =
   | "appearance"
@@ -74,7 +80,10 @@ export type SettingsTabId =
   | "notifications"
   | "storage"
   | "cloud"
-  | "mobile";
+  | "mobile"
+  | "translation"
+  | "player"
+  | "system";
 
 interface SettingsViewProps {
   lang: AppLanguage;
@@ -96,6 +105,8 @@ interface SettingsViewProps {
     desc?: string,
     tone?: "info" | "success" | "error",
   ) => void;
+  onCheckUpdate?: () => Promise<void>;
+  onOpenFeedback?: () => void;
 }
 
 export function SettingsView({
@@ -114,6 +125,8 @@ export function SettingsView({
   cloudAccounts,
   onRefreshLibraryState,
   onToast,
+  onCheckUpdate,
+  onOpenFeedback,
 }: SettingsViewProps) {
   const t = uiCopy(lang);
   const pt = lang === "pt-BR";
@@ -684,6 +697,24 @@ export function SettingsView({
       label: pt ? "Pastas & Cache" : "Folders & Storage",
       desc: pt ? "Animes, Cinema, Mangás e idioma" : "Paths, cache & language",
       icon: FolderOpen,
+    },
+    {
+      id: "system",
+      label: pt ? "Sistema & Atualizações" : "System & Updates",
+      desc: pt ? "Bandeja, iniciar com o Windows, versão" : "Tray, start with Windows, version",
+      icon: MonitorCog,
+    },
+    {
+      id: "player",
+      label: pt ? "Player & Streaming" : "Player & Streaming",
+      desc: pt ? "Assistir no app, RAM/disco, Anime4K" : "In-app player, RAM/disk, Anime4K",
+      icon: PlayCircle,
+    },
+    {
+      id: "translation",
+      label: pt ? "Tradução" : "Translation",
+      desc: pt ? "Tradutor de mangás (OCR e IA)" : "Manga translator (OCR & AI)",
+      icon: Languages,
     },
     {
       id: "cloud",
@@ -1869,6 +1900,26 @@ export function SettingsView({
           {/* ==============================================================
               5. CLOUD SYNC, MIHON (.TACHIBK) & LOCAL BACKUPS
              ============================================================== */}
+          {activeTab === "player" && <PlayerSettingsTab lang={lang} onToast={onToast} />}
+
+          {activeTab === "system" && (
+            <SystemSettingsTab
+              lang={lang}
+              onToast={onToast}
+              onCheckUpdate={onCheckUpdate ?? (async () => {})}
+              onOpenFeedback={onOpenFeedback ?? (() => {})}
+            />
+          )}
+
+          {activeTab === "translation" && (
+            <TranslationSettingsTab
+              lang={lang}
+              librarySettings={librarySettings}
+              onUpdateLibrarySettings={onUpdateLibrarySettings}
+              onToast={onToast}
+            />
+          )}
+
           {activeTab === "cloud" && (
             <div className="space-y-5">
               {/* Mihon Importer + Local File Backup */}

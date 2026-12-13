@@ -1,9 +1,10 @@
 name: Release Windows
 
+# Official releases (since v2.1.0) are published by the maintainer with the full
+# portable package: Yozora Anime.exe + libmpv-2.dll (LGPL player) + WebView2Loader.dll
+# + manifest.json used by the in-app updater. This workflow builds WITHOUT the player
+# DLL, so it only runs on demand (it no longer triggers on tag pushes).
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag:
