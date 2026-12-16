@@ -39,7 +39,7 @@
 
 ## 🇧🇷 Português (Brasil)
 
-> **Novo na 2.1.0:** player embutido, assistir sem baixar, pacotes de episódios em ordem, "Continuar assistindo" no segundo exato, tradutor de mangá com Google Lens e atualização automática. [Veja tudo o que mudou](CHANGELOG.md).
+> **Novo na 2.1:** player embutido, assistir sem baixar, pacotes de episódios em ordem, "Continuar assistindo" no segundo exato, tradutor de mangá com Google Lens e atualização automática. **2.1.1:** filmes e séries com dublado/dual áudio sempre primeiro e muito mais versões dubladas encontradas. [Veja tudo o que mudou](CHANGELOG.md).
 
 ### O que é o Yozora?
 
@@ -49,7 +49,7 @@ O Yozora junta num app só, para Windows, o que normalmente pede cinco programas
 
 ### ⬇️ Baixar e instalar
 
-1. Abra a **[última versão em Releases](https://github.com/XAlefeX/yozora-studio/releases/latest)** e baixe **`Yozora-Anime-v2.1.0-win-x64.zip`**.
+1. Abra a **[última versão em Releases](https://github.com/XAlefeX/yozora-studio/releases/latest)** e baixe o pacote completo **`Yozora-Anime-v…-win-x64.zip`** (o número é a versão).
 2. Extraia numa pasta sua, por exemplo `C:\Yozora` ou `Documentos\Yozora`. Evite *Arquivos de Programas*: o atualizador precisa gravar na pasta do app.
 3. Abra **`Yozora Anime.exe`**. Deixe `libmpv-2.dll` e `WebView2Loader.dll` na mesma pasta (o player usa o `libmpv-2.dll`).
 4. Se aparecer **"O Windows protegeu o computador"** (SmartScreen), clique em **Mais informações → Executar assim mesmo**. O aviso aparece porque o executável não tem certificado pago; o código está todo aqui e os hashes SHA-256 estão no `SHA256SUMS.txt` da release.
@@ -200,7 +200,7 @@ Código sob a **[Licença MIT](LICENSE)**. O pacote para Windows inclui o **libm
 
 ## 🇺🇸 English
 
-> **New in 2.1.0:** built-in player, stream without downloading, episode packs in order, "Continue watching" to the exact second, Google Lens manga translator and automatic updates. [See the full changelog](CHANGELOG.md) (in Portuguese).
+> **New in 2.1:** built-in player, stream without downloading, episode packs in order, "Continue watching" to the exact second, Google Lens manga translator and automatic updates. **2.1.1:** dubbed/dual-audio movie and series torrents always first, and many more dubbed releases found. [See the full changelog](CHANGELOG.md) (in Portuguese).
 
 ### What is Yozora?
 
@@ -210,7 +210,7 @@ It is **free and open source (MIT)**, runs on your PC, **no mandatory account an
 
 ### ⬇️ Download & install
 
-1. Open the **[latest release](https://github.com/XAlefeX/yozora-studio/releases/latest)** and download **`Yozora-Anime-v2.1.0-win-x64.zip`**.
+1. Open the **[latest release](https://github.com/XAlefeX/yozora-studio/releases/latest)** and download the full package **`Yozora-Anime-v…-win-x64.zip`** (the number is the version).
 2. Extract it to a folder you own, e.g. `C:\Yozora` or `Documents\Yozora` (avoid *Program Files*: the updater writes into the app folder).
 3. Run **`Yozora Anime.exe`**. Keep `libmpv-2.dll` and `WebView2Loader.dll` next to it (the player uses `libmpv-2.dll`).
 4. If **"Windows protected your PC"** (SmartScreen) shows up, click **More info → Run anyway**. The executable has no paid certificate; the source is all here and SHA-256 hashes are in the release's `SHA256SUMS.txt`.

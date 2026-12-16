@@ -12,6 +12,9 @@ use crate::nyaa::build_boosted_magnet;
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const SOURCE_DEADLINE: Duration = Duration::from_millis(4200);
+/// Sites brasileiros (fonte principal de dublado/dual áudio): busca + página do post são
+/// dois pedidos e passam fácil de 4 s em séries longas.
+const BR_SOURCE_DEADLINE: Duration = Duration::from_millis(8000);
 const TORRENT_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
 type TorrentCacheMap = Mutex<HashMap<String, (Instant, Vec<CinemaTorrentItem>)>>;
@@ -271,7 +274,9 @@ pub fn classify_cinema_audio(
         && !low.contains("dublado")
         && !combined.contains("🇧🇷");
 
+    // 🇵🇹 = áudio em português no Torrentio (ele usa essa bandeira também para o PT-BR)
     let has_br_flag = combined.contains("🇧🇷")
+        || combined.contains("🇵🇹")
         || low.contains("pt-br")
         || low.contains("ptbr")
         || low.contains("portugues")
@@ -588,6 +593,159 @@ struct TorrentioStream {
     info_hash: String,
 }
 
+/// Lê um resultado do Torrentio. Formato atual do texto: nome do torrent, (nome do arquivo,
+/// em pacotes), "👤 seeders 💾 tamanho ⚙️ provedor" e a linha de idiomas ("Dual Audio / 🇬🇧 / 🇵🇹").
+pub fn parse_torrentio_stream(name: &str, title: &str, info_hash: &str) -> Option<CinemaTorrentItem> {
+    if info_hash.len() < 32 {
+        return None;
+    }
+    let lines: Vec<&str> = title.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let release_title = lines.first().copied().unwrap_or("Torrent").to_string();
+    // A linha "👤 … 💾 … ⚙️ …" pode vir depois do nome do arquivo (pacotes); a de idiomas vem logo após.
+    let meta_idx = lines.iter().position(|l| l.contains('👤') || l.contains('💾'));
+    let meta_line = meta_idx.map(|i| lines[i]).unwrap_or_default();
+    let langs_line = meta_idx.and_then(|i| lines.get(i + 1).copied()).unwrap_or_default();
+
+    let seeders = meta_line
+        .split('👤')
+        .nth(1)
+        .and_then(|part| part.split_whitespace().next())
+        .and_then(|n| n.parse::<u32>().ok())
+        .unwrap_or(0);
+    let size_label = meta_line
+        .split('💾')
+        .nth(1)
+        .and_then(|part| part.split("⚙️").next())
+        .map(str::trim)
+        .unwrap_or("—")
+        .to_string();
+    let provider = meta_line
+        .split("⚙️")
+        .nth(1)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("Torrentio");
+
+    let source_is_br = ["bludv", "comando", "micoleaodublado"].iter().any(|p| provider.eq_ignore_ascii_case(p))
+        || langs_line.contains("🇧🇷");
+    let magnet = build_boosted_magnet(info_hash, &release_title);
+    let hint = format!("{} {} {}", name.replace('\n', " "), langs_line, provider);
+    build_torrent_item(provider, release_title, &magnet, size_label, seeders, &hint, source_is_br, None)
+}
+
+/// Faixa de temporadas de um pacote ("1ª até 8ª", "1ª a 8ª", "S01-S06", "Temporadas 1-8");
+/// "Temporadas Completas" / "Todas as Temporadas" / "Complete Series" = todas.
+pub fn season_range_in_title(title: &str) -> Option<(u32, u32)> {
+    // "1ª" vira "1a", "até" vira "ate", "S01-S06" vira "s01 s06"
+    let low = normalize_search_text(title);
+    if ["temporadas completas", "todas as temporadas", "complete series", "serie completa"]
+        .iter()
+        .any(|p| low.contains(p))
+    {
+        return Some((1, 99));
+    }
+    let toks: Vec<&str> = low.split(' ').collect();
+    let ordinal = |t: &str| -> Option<u32> {
+        t.strip_suffix('a').filter(|n| !n.is_empty() && n.len() <= 2).and_then(|n| n.parse().ok())
+    };
+    let s_num = |t: &str| -> Option<u32> {
+        t.strip_prefix('s')
+            .filter(|n| !n.is_empty() && n.len() <= 2 && n.chars().all(|c| c.is_ascii_digit()))
+            .and_then(|n| n.parse().ok())
+    };
+    for i in 0..toks.len() {
+        // "1a ate 8a" / "1a a 8a"
+        if i + 2 < toks.len()
+            && let (Some(a), Some(b)) = (ordinal(toks[i]), ordinal(toks[i + 2]))
+            && matches!(toks[i + 1], "ate" | "a")
+            && b > a
+        {
+            return Some((a, b));
+        }
+        // "s01 s06"
+        if i + 1 < toks.len()
+            && let (Some(a), Some(b)) = (s_num(toks[i]), s_num(toks[i + 1]))
+            && b > a
+        {
+            return Some((a, b));
+        }
+        // "temporadas 1 5" / "seasons 1 8"
+        if i + 2 < toks.len()
+            && matches!(toks[i], "temporadas" | "temporada" | "seasons" | "season")
+            && let (Ok(a), Ok(b)) = (toks[i + 1].parse::<u32>(), toks[i + 2].parse::<u32>())
+            && b > a
+        {
+            return Some((a, b));
+        }
+    }
+    None
+}
+
+/// O texto fala da temporada pedida (2), de pacote com várias temporadas (1) ou de outra (0).
+fn season_link_score(text: &str, season: u32) -> i32 {
+    let low = format!(" {} ", normalize_search_text(text));
+    let has = |p: &str| low.contains(&format!(" {p} "));
+    let s = season;
+    if has(&format!("{s}a temporada"))
+        || has(&format!("temporada {s}"))
+        || has(&format!("s{s:02}"))
+        || has(&format!("season {s}"))
+        || has(&format!("{s} temporada"))
+    {
+        2
+    } else if low.contains("temporadas") || low.contains("completa") || low.contains("complete") {
+        1
+    } else {
+        0
+    }
+}
+
+/// Links de posts na página de busca de um site WordPress: aceita o endereço configurado e o
+/// endereço para onde o site redirecionou; com temporada pedida, a página dela vem primeiro.
+pub fn pick_post_links(
+    html: &str,
+    bases: &[&str],
+    targets: &[String],
+    year: Option<&str>,
+    season: Option<u32>,
+) -> Vec<String> {
+    let doc = Html::parse_document(html);
+    let Ok(sel) = Selector::parse("a[href]") else {
+        return Vec::new();
+    };
+    let mut found: Vec<(i32, usize, String)> = Vec::new();
+    for (pos, a) in doc.select(&sel).enumerate() {
+        let Some(href) = a.value().attr("href") else {
+            continue;
+        };
+        let Some(base) = bases.iter().find(|b| !b.is_empty() && href.starts_with(**b)) else {
+            continue;
+        };
+        let low = href.to_ascii_lowercase();
+        if low.contains("/?s=")
+            || low.contains("/feed")
+            || low.contains("/category/")
+            || low.contains("/tag/")
+            || low.contains("/genero/")
+            || low.contains("/page/")
+            || low.ends_with(".jpg")
+            || low.ends_with(".webp")
+            || low.trim_end_matches('/') == base.trim_end_matches('/')
+        {
+            continue;
+        }
+        let text = a.text().collect::<Vec<_>>().join(" ");
+        let combined = format!("{text} {href}");
+        if !title_matches_query(&combined, targets, year) || found.iter().any(|(_, _, u)| u == href) {
+            continue;
+        }
+        let score = season.map_or(0, |s| season_link_score(&combined, s));
+        found.push((score, pos, href.to_string()));
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, _, u)| u).collect()
+}
+
 async fn query_torrentio(
     client: &Client,
     imdb_id: &str,
@@ -604,15 +762,27 @@ async fn query_torrentio(
         format!("movie/{imdb_id}")
     };
 
-    let providers = if prefer_en {
-        "yts,eztv,rarbg,1337x,thepiratebay,torrentgalaxy"
-    } else {
-        "comando,bludv,micoleaodublado,yts,eztv,rarbg,1337x,thepiratebay,torrentgalaxy"
-    };
-    let url = format!(
-        "https://torrentio.strem.fun/providers={providers}/stream/{id_path}.json"
+    const GLOBAL: &str = "yts,eztv,rarbg,1337x,thepiratebay,torrentgalaxy";
+    if prefer_en {
+        return torrentio_streams(client, GLOBAL, &id_path).await;
+    }
+    // Os provedores brasileiros (dublado/dual) têm poucos seeders e ficam fora do topo quando
+    // vêm misturados aos internacionais: pedido separado, em paralelo, e os dois juntos.
+    let (br, global) = tokio::join!(
+        torrentio_streams(client, "comando,bludv,micoleaodublado", &id_path),
+        torrentio_streams(client, GLOBAL, &id_path),
     );
+    let mut out = br;
+    for item in global {
+        if !out.iter().any(|x| x.info_hash == item.info_hash) {
+            out.push(item);
+        }
+    }
+    out
+}
 
+async fn torrentio_streams(client: &Client, providers: &str, id_path: &str) -> Vec<CinemaTorrentItem> {
+    let url = format!("https://torrentio.strem.fun/providers={providers}/stream/{id_path}.json");
     let Ok(resp) = client
         .get(&url)
         .header("User-Agent", BROWSER_UA)
@@ -628,60 +798,12 @@ async fn query_torrentio(
     let Ok(parsed) = resp.json::<TorrentioResp>().await else {
         return Vec::new();
     };
-
-    let mut out = Vec::new();
-    for s in parsed.streams.into_iter().take(40) {
-        if s.info_hash.len() < 32 {
-            continue;
-        }
-        let lines: Vec<&str> = s.title.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-        let release_title = lines.first().copied().unwrap_or("Torrent").to_string();
-        let meta_line = lines.get(1).copied().unwrap_or_default();
-        let flags_line = lines.get(2).copied().unwrap_or_default();
-
-        // Parse "👤 124 💾 2.85 GB ⚙️ BluDV"
-        let seeders = meta_line
-            .split("👤")
-            .nth(1)
-            .and_then(|part| part.split_whitespace().next())
-            .and_then(|n| n.parse::<u32>().ok())
-            .unwrap_or(0);
-        let size_label = meta_line
-            .split("💾")
-            .nth(1)
-            .and_then(|part| part.split("⚙️").next())
-            .map(str::trim)
-            .unwrap_or("—")
-            .to_string();
-        let provider = meta_line
-            .split("⚙️")
-            .nth(1)
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .unwrap_or("Torrentio");
-
-        let source_is_br = provider.eq_ignore_ascii_case("bludv")
-            || provider.eq_ignore_ascii_case("comando")
-            || provider.eq_ignore_ascii_case("micoleaodublado")
-            || flags_line.contains("🇧🇷");
-
-        let magnet = build_boosted_magnet(&s.info_hash, &release_title);
-        let hint = format!("{} {} {}", s.name.replace('\n', " "), flags_line, provider);
-
-        if let Some(item) = build_torrent_item(
-            provider,
-            release_title,
-            &magnet,
-            size_label,
-            seeders,
-            &hint,
-            source_is_br,
-            None,
-        ) {
-            out.push(item);
-        }
-    }
-    out
+    parsed
+        .streams
+        .into_iter()
+        .take(60)
+        .filter_map(|s| parse_torrentio_stream(&s.name, &s.title, &s.info_hash))
+        .collect()
 }
 
 /// 2. StarckFilmes inline catalog extractor (`starckfilmes-v34.com`)
@@ -766,8 +888,9 @@ async fn query_br_wordpress_site(
     queries: &[String],
     targets: &[String],
     year: Option<&str>,
+    season: Option<u32>,
 ) -> Vec<CinemaTorrentItem> {
-    let mut best_post_url: Option<String> = None;
+    let mut post_urls: Vec<String> = Vec::new();
 
     for q in queries.iter().take(2) {
         let enc = url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>();
@@ -785,67 +908,42 @@ async fn query_br_wordpress_site(
         if !resp.status().is_success() {
             continue;
         }
+        // Esses sites trocam de domínio e redirecionam: vale o endereço configurado e o final.
+        let final_base = resp.url().origin().ascii_serialization();
         let Ok(html) = resp.text().await else {
             continue;
         };
-
-        let doc = Html::parse_document(&html);
-        if let Ok(sel_a) = Selector::parse("a[href]") {
-            for a in doc.select(&sel_a) {
-                let Some(href) = a.value().attr("href") else {
-                    continue;
-                };
-                if !href.starts_with(base_url) {
-                    continue;
-                }
-                let low_h = href.to_ascii_lowercase();
-                if low_h.contains("/?s=")
-                    || low_h.contains("/feed")
-                    || low_h.contains("/category/")
-                    || low_h.contains("/tag/")
-                    || low_h.contains("/genero/")
-                    || low_h.contains("/page/")
-                    || low_h.ends_with(".jpg")
-                    || low_h.ends_with(".webp")
-                    || low_h.trim_end_matches('/') == base_url.trim_end_matches('/')
-                {
-                    continue;
-                }
-                let link_text: String = a.text().collect::<Vec<_>>().join(" ");
-                let combined_text = format!("{link_text} {href}");
-                if title_matches_query(&combined_text, targets, year) {
-                    best_post_url = Some(href.to_string());
-                    break;
-                }
-            }
-        }
-        if best_post_url.is_some() {
+        post_urls = pick_post_links(&html, &[base_url, final_base.as_str()], targets, year, season);
+        if !post_urls.is_empty() {
             break;
         }
     }
 
-    let Some(post_url) = best_post_url else {
-        return Vec::new();
-    };
-
-    let Ok(resp) = client
-        .get(&post_url)
-        .header("User-Agent", BROWSER_UA)
-        .header("Accept-Language", "pt-BR,pt;q=0.9")
-        .timeout(Duration::from_secs(9))
-        .send()
-        .await
-    else {
-        return Vec::new();
-    };
-    if !resp.status().is_success() {
-        return Vec::new();
+    let mut out: Vec<CinemaTorrentItem> = Vec::new();
+    for post_url in post_urls.iter().take(2) {
+        let Ok(resp) = client
+            .get(post_url)
+            .header("User-Agent", BROWSER_UA)
+            .header("Accept-Language", "pt-BR,pt;q=0.9")
+            .timeout(Duration::from_secs(9))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(detail_html) = resp.text().await else {
+            continue;
+        };
+        for item in extract_magnets_from_br_detail_html(source_name, post_url, &detail_html) {
+            if !out.iter().any(|x| x.info_hash == item.info_hash) {
+                out.push(item);
+            }
+        }
     }
-    let Ok(detail_html) = resp.text().await else {
-        return Vec::new();
-    };
-
-    extract_magnets_from_br_detail_html(source_name, &post_url, &detail_html)
+    out
 }
 
 pub fn extract_magnets_from_br_detail_html(
@@ -1344,7 +1442,7 @@ pub async fn search_cinema_torrents(
         async {
             if !prefer_en {
                 tokio::time::timeout(
-                    SOURCE_DEADLINE,
+                    BR_SOURCE_DEADLINE,
                     query_br_wordpress_site(
                         client,
                         "ApacheTorrents",
@@ -1352,6 +1450,7 @@ pub async fn search_cinema_torrents(
                         &queries,
                         &match_targets,
                         year,
+                        season,
                     ),
                 )
                 .await
@@ -1363,7 +1462,7 @@ pub async fn search_cinema_torrents(
         async {
             if !prefer_en {
                 tokio::time::timeout(
-                    SOURCE_DEADLINE,
+                    BR_SOURCE_DEADLINE,
                     query_br_wordpress_site(
                         client,
                         "BaixeTorrentHD",
@@ -1371,6 +1470,7 @@ pub async fn search_cinema_torrents(
                         &queries,
                         &match_targets,
                         year,
+                        season,
                     ),
                 )
                 .await
@@ -1382,7 +1482,7 @@ pub async fn search_cinema_torrents(
         async {
             if !prefer_en {
                 tokio::time::timeout(
-                    SOURCE_DEADLINE,
+                    BR_SOURCE_DEADLINE,
                     query_starckfilmes(client, &primary_q, &match_targets, year),
                 )
                 .await
@@ -1394,7 +1494,7 @@ pub async fn search_cinema_torrents(
         async {
             if !prefer_en {
                 tokio::time::timeout(
-                    SOURCE_DEADLINE,
+                    BR_SOURCE_DEADLINE,
                     query_br_wordpress_site(
                         client,
                         "TorrentFilmesHD",
@@ -1402,6 +1502,7 @@ pub async fn search_cinema_torrents(
                         &queries,
                         &match_targets,
                         year,
+                        season,
                     ),
                 )
                 .await
@@ -1413,7 +1514,7 @@ pub async fn search_cinema_torrents(
         async {
             if !prefer_en {
                 tokio::time::timeout(
-                    SOURCE_DEADLINE,
+                    BR_SOURCE_DEADLINE,
                     query_br_wordpress_site(
                         client,
                         "UniversoTorrent",
@@ -1421,6 +1522,7 @@ pub async fn search_cinema_torrents(
                         &queries,
                         &match_targets,
                         year,
+                        season,
                     ),
                 )
                 .await
@@ -1503,6 +1605,25 @@ pub async fn search_cinema_torrents(
                 }
             }
 
+            // Pacote com várias temporadas ("1ª até 8ª", "S01-S06", "Temporadas Completas") que
+            // cobre a temporada pedida: fica na lista, marcado como pacote.
+            if media_type == "series"
+                && let Some(want_s) = season
+                && let Some((a, b)) = season_range_in_title(&item.title)
+                && (a..=b).contains(&want_s)
+            {
+                item.detected_season = Some(want_s);
+                item.detected_episode = None;
+                item.is_season_pack = true;
+                let (pt, en) = if b >= 99 {
+                    ("Todas as temporadas".to_string(), "All seasons".to_string())
+                } else {
+                    (format!("Temporadas {a}–{b}"), format!("Seasons {a}–{b}"))
+                };
+                item.season_badge_pt = Some(pt);
+                item.season_badge_en = Some(en);
+            }
+
             // Skip clearly wrong seasons when user explicitly selected Season N on a series
             if media_type == "series"
                 && let (Some(want_s), Some(det_s)) = (season, item.detected_season)
@@ -1583,30 +1704,7 @@ pub async fn search_cinema_torrents(
     let mut items: Vec<CinemaTorrentItem> = dedup.into_values().collect();
     let wants_full_season_pack = media_type == "series" && episode.is_none();
 
-    items.sort_by(|a, b| {
-        let qa = classify_cinema_quality(&a.title, &a.quality_label);
-        let qb = classify_cinema_quality(&b.title, &b.quality_label);
-        let aa = classify_cinema_audio(&a.title, &a.audio_label_pt, a.is_dubbed_or_dual);
-        let ab = classify_cinema_audio(&b.title, &b.audio_label_pt, b.is_dubbed_or_dual);
-
-        // 1. Official non-CAM ALWAYS before CAM
-        a.is_cam_or_low_quality
-            .cmp(&b.is_cam_or_low_quality)
-            // 2. When user picked "Temporada Completa", put full season packs first
-            .then_with(|| {
-                if wants_full_season_pack {
-                    b.is_season_pack.cmp(&a.is_season_pack)
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
-            // 3. Dual/Dubbed PT-BR before foreign-only
-            .then_with(|| b.is_dubbed_or_dual.cmp(&a.is_dubbed_or_dual))
-            // 4. Combined quality + audio rank
-            .then_with(|| (qb.rank_score + ab.rank_score).cmp(&(qa.rank_score + aa.rank_score)))
-            // 5. Highest seeders
-            .then_with(|| b.seeders.cmp(&a.seeders))
-    });
+    sort_cinema_torrents(&mut items, wants_full_season_pack);
 
     items.truncate(60);
 
@@ -1620,6 +1718,35 @@ pub async fn search_cinema_torrents(
     }
 
     items
+}
+
+/// Ordem da lista de torrents de filmes e séries (pedido do dono): dublado/dual áudio
+/// sempre primeiro e, dentro de cada grupo, quem tem mais seeders primeiro. CAM vai para o
+/// fim do seu grupo; a qualidade só desempata.
+pub fn sort_cinema_torrents(items: &mut [CinemaTorrentItem], wants_full_season_pack: bool) {
+    items.sort_by(|a, b| {
+        // 1. Pediu "Temporada completa": pacotes primeiro
+        let pack = if wants_full_season_pack {
+            b.is_season_pack.cmp(&a.is_season_pack)
+        } else {
+            std::cmp::Ordering::Equal
+        };
+        pack
+            // 2. Dublado / dual áudio PT-BR antes do resto
+            .then_with(|| b.is_dubbed_or_dual.cmp(&a.is_dubbed_or_dual))
+            // 3. CAM no fim do grupo
+            .then_with(|| a.is_cam_or_low_quality.cmp(&b.is_cam_or_low_quality))
+            // 4. Mais seeders primeiro
+            .then_with(|| b.seeders.cmp(&a.seeders))
+            // 5. Desempate: qualidade + áudio
+            .then_with(|| {
+                let qa = classify_cinema_quality(&a.title, &a.quality_label);
+                let qb = classify_cinema_quality(&b.title, &b.quality_label);
+                let aa = classify_cinema_audio(&a.title, &a.audio_label_pt, a.is_dubbed_or_dual);
+                let ab = classify_cinema_audio(&b.title, &b.audio_label_pt, b.is_dubbed_or_dual);
+                (qb.rank_score + ab.rank_score).cmp(&(qa.rank_score + aa.rank_score))
+            })
+    });
 }
 
 // =============================================================================
@@ -2545,6 +2672,176 @@ pub async fn fetch_direct_page_details(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn torrent(id: &str, quality: &str, dubbed: bool, cam: bool, pack: bool, seeders: u32) -> CinemaTorrentItem {
+        CinemaTorrentItem {
+            id: id.into(),
+            source: "teste".into(),
+            title: format!("Filme {id} {quality}"),
+            magnet_uri: String::new(),
+            info_hash: id.into(),
+            size_label: "—".into(),
+            seeders,
+            quality_tier: if cam { "cam".into() } else { "excellent".into() },
+            quality_label: quality.into(),
+            quality_badge_pt: quality.into(),
+            quality_badge_en: quality.into(),
+            is_cam_or_low_quality: cam,
+            audio_kind: if dubbed { "dual".into() } else { "subbed".into() },
+            audio_label_pt: if dubbed { "Dual Áudio".into() } else { "Legendado".into() },
+            audio_label_en: String::new(),
+            is_dubbed_or_dual: dubbed,
+            needs_external_subtitle: !dubbed,
+            codec_tag: String::new(),
+            detected_season: None,
+            detected_episode: None,
+            is_season_pack: pack,
+            season_badge_pt: None,
+            season_badge_en: None,
+            page_url: None,
+        }
+    }
+
+    fn ids(items: &[CinemaTorrentItem]) -> Vec<&str> {
+        items.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    const HASH: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn torrentio_pack_stream_reads_seeders_provider_and_dual_audio() {
+        let title = "Game of Thrones 1ª a 8ª Temporada Completa [720p-1080p] [BluRay] [DUAL]\n[COMANDOTORRENTS.COM] Game of Thrones 1ª Temporada Completa 2011 [720p] [DUAL]/Game.Of.Thrones.S01E01.BluRay.720p.DUAL.WWW.COMANDOTORRENTS.COM.mkv\n👤 19 💾 836.41 MB ⚙️ Comando\nDual Audio / 🇬🇧 / 🇵🇹";
+        let it = parse_torrentio_stream("Torrentio\n720p", title, HASH).expect("item");
+        assert_eq!(it.seeders, 19);
+        assert_eq!(it.source, "Comando");
+        assert_eq!(it.size_label, "836.41 MB");
+        assert!(it.is_dubbed_or_dual);
+        assert_eq!(it.audio_kind, "dual");
+    }
+
+    #[test]
+    fn torrentio_portuguese_flag_counts_as_dubbed_and_english_only_does_not() {
+        let pt = parse_torrentio_stream(
+            "Torrentio\n1080p",
+            "Game.of.Thrones.Completo.1080p.HBO.WEB-DL-PiA\nGame.of.Thrones.S01E01.1080p.mkv\n👤 8 💾 1.62 GB ⚙️ Comando\n🇬🇧 / 🇵🇹",
+            HASH,
+        )
+        .expect("item");
+        assert!(pt.is_dubbed_or_dual);
+        assert_eq!(pt.seeders, 8);
+        let antigo = parse_torrentio_stream(
+            "Torrentio\n720p",
+            "Game Of Thrones: 1ª Temporada (2011) 720p Dual Audio\n👤 14 💾 505.38 MB ⚙️ BluDV\nDual Audio / 🇵🇹",
+            HASH,
+        )
+        .expect("item");
+        assert!(antigo.is_dubbed_or_dual);
+        assert_eq!((antigo.seeders, antigo.source.as_str()), (14, "BluDV"));
+        let en = parse_torrentio_stream("Torrentio\n1080p", "Game.of.Thrones.S01E01.1080p.WEB\n👤 300 💾 2 GB ⚙️ EZTV\n🇬🇧", HASH)
+            .expect("item");
+        assert!(!en.is_dubbed_or_dual);
+        assert_eq!(en.seeders, 300);
+    }
+
+    #[test]
+    fn multi_season_packs_cover_the_requested_season() {
+        assert_eq!(season_range_in_title("Game of Thrones 1ª até 8ª Temporada (2011) - Dublado"), Some((1, 8)));
+        assert_eq!(season_range_in_title("Game.Of.Thrones.S01-S06.1080p.Bluray.x265.DUAL"), Some((1, 6)));
+        assert_eq!(season_range_in_title("Game of Thrones 1ª a 8ª Temporada Completa [720p-1080p]"), Some((1, 8)));
+        assert_eq!(season_range_in_title("Game of Thrones - Temporadas Completas (1080p)"), Some((1, 99)));
+        assert_eq!(season_range_in_title("Breaking Bad Temporadas 1-5 Dual"), Some((1, 5)));
+        assert_eq!(season_range_in_title("Game of Thrones 1ª Temporada Completa"), None);
+        assert_eq!(season_range_in_title("Game of Thrones S03E04 1080p"), None);
+    }
+
+    #[test]
+    fn br_search_accepts_links_on_the_redirected_domain_and_prefers_the_season() {
+        let html = r#"<a href="https://www.baixetorrent2.org/game-of-thrones-8a-temporada/">Game of Thrones 8ª Temporada Torrent</a>
+            <a href="https://www.baixetorrent2.org/game-of-thrones-1a-temporada/">Game of Thrones 1ª Temporada Torrent (2011) Dual Áudio</a>
+            <a href="https://www.baixetorrent2.org/category/series/">Game of Thrones séries</a>
+            <a href="https://outro.site/game-of-thrones/">Game of Thrones</a>"#;
+        let bases = ["https://www.baixetorrenthd.org", "https://www.baixetorrent2.org"];
+        let links = pick_post_links(html, &bases, &["Game of Thrones".to_string()], Some("2011"), Some(1));
+        assert_eq!(
+            links.first().map(String::as_str),
+            Some("https://www.baixetorrent2.org/game-of-thrones-1a-temporada/")
+        );
+        assert!(!links.iter().any(|l| l.contains("outro.site") || l.contains("/category/")), "{links:?}");
+    }
+
+    /// Diagnóstico ao vivo: o que cada fonte devolve para Game of Thrones T1 (sem prazo).
+    #[tokio::test]
+    #[ignore = "diagnóstico ao vivo das fontes de torrent"]
+    async fn live_diag_game_of_thrones_sources() {
+        let client = crate::scraper::build_http_client().expect("http");
+        let (imdb, title, year) = ("tt0944947", "Game of Thrones", Some("2011"));
+        let queries = vec![format!("{title} 1ª Temporada"), title.to_string()];
+        let targets = vec![title.to_string()];
+        let show = |nome: &str, t: std::time::Instant, v: &[CinemaTorrentItem]| {
+            let dub = v.iter().filter(|x| x.is_dubbed_or_dual).count();
+            eprintln!("{nome:16} {:>5} ms  itens={:<3} dublados={dub}", t.elapsed().as_millis(), v.len());
+            for x in v.iter().filter(|x| x.is_dubbed_or_dual).take(2) {
+                eprintln!("    dub: {} | seeds {}", x.title.chars().take(90).collect::<String>(), x.seeders);
+            }
+        };
+        for ep in [None, Some(1)] {
+            eprintln!("--- episódio {ep:?}");
+            let t = std::time::Instant::now();
+            let v = query_torrentio(&client, imdb, "series", Some(1), ep.or(Some(1)), false).await;
+            show("Torrentio", t, &v);
+        }
+        for (nome, base) in [
+            ("ApacheTorrents", "https://apachetorrents.com"),
+            ("BaixeTorrentHD", "https://www.baixetorrenthd.org"),
+            ("TorrentFilmesHD", "https://www.torrentfilmeshd3.net"),
+            ("UniversoTorrent", "https://universotorrent1.com"),
+        ] {
+            let t = std::time::Instant::now();
+            let v = query_br_wordpress_site(&client, nome, base, &queries, &targets, year, Some(1)).await;
+            show(nome, t, &v);
+        }
+        let t = std::time::Instant::now();
+        let v = query_starckfilmes(&client, title, &targets, year).await;
+        show("StarckFilmes", t, &v);
+        let t = std::time::Instant::now();
+        let v = query_apibay(&client, imdb, Some(1), None).await;
+        show("apibay", t, &v);
+        let t = std::time::Instant::now();
+        let v = query_eztv(&client, imdb, Some(1), None).await;
+        show("EZTV", t, &v);
+        let t = std::time::Instant::now();
+        let v = search_cinema_torrents(&client, imdb, "series", title, title, year, Some(1), None, "pt-BR").await;
+        show("BUSCA COMPLETA", t, &v);
+    }
+
+    #[test]
+    fn torrents_show_dubbed_first_then_most_seeders() {
+        let mut items = vec![
+            torrent("dub-4k-2", "2160p", true, false, false, 2),
+            torrent("leg-1080-900", "1080p", false, false, false, 900),
+            torrent("dub-1080-500", "1080p", true, false, false, 500),
+            torrent("leg-cam-5", "CAM", false, true, false, 5),
+            torrent("dual-720-50", "720p", true, false, false, 50),
+            torrent("dub-cam-1000", "CAM", true, true, false, 1000),
+        ];
+        sort_cinema_torrents(&mut items, false);
+        assert_eq!(
+            ids(&items),
+            vec!["dub-1080-500", "dual-720-50", "dub-4k-2", "dub-cam-1000", "leg-1080-900", "leg-cam-5"]
+        );
+    }
+
+    #[test]
+    fn full_season_request_puts_packs_first_then_dubbed_and_seeders() {
+        let mut items = vec![
+            torrent("ep-dub-300", "1080p", true, false, false, 300),
+            torrent("pack-leg-80", "1080p", false, false, true, 80),
+            torrent("pack-dub-10", "1080p", true, false, true, 10),
+            torrent("pack-dub-40", "720p", true, false, true, 40),
+        ];
+        sort_cinema_torrents(&mut items, true);
+        assert_eq!(ids(&items), vec!["pack-dub-40", "pack-dub-10", "pack-leg-80", "ep-dub-300"]);
+    }
 
     #[test]
     fn quality_verifier_strictly_flags_cam_hdts_and_verifies_official_4k_hevc() {

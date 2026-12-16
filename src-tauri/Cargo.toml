@@ -1,6 +1,6 @@
 [package]
 name = "darkmahou-studio"
-version = "2.1.0"
+version = "2.1.1"
 description = "Yozora Anime — Catálogo sazonal e cliente P2P BitTorrent nativo em Rust"
 authors = ["Yozora Studio"]
 edition = "2024"

@@ -3,6 +3,17 @@
 Formato: cada versão tem as seções `### Novidades`, `### Correções` e `### Melhorias`.
 O aviso de atualização dentro do app mostra exatamente essas seções.
 
+## [2.1.1] - 2026-12-16
+
+### Correções
+- Segurança: a chave do Google Lens usada pelo tradutor saiu do código-fonte e agora entra só na hora de compilar. O GitHub tinha acusado essa chave como exposta.
+- Filmes e séries: versões dubladas que já vinham na busca não eram reconhecidas como dubladas e apareciam com 0 seeders (o formato do Torrentio mudou).
+- Filmes e séries: três sites brasileiros mudaram de endereço e a busca neles voltava vazia; agora segue o endereço novo.
+
+### Melhorias
+- Filmes e séries: na lista de torrents, os dublados e dual áudio aparecem sempre primeiro e, dentro de cada grupo, quem tem mais seeders vem antes. Versões CAM ficam no fim do grupo.
+- Filmes e séries: a busca acha muito mais versões dubladas — os provedores brasileiros são consultados à parte e pacotes com várias temporadas ("1ª até 8ª", "S01-S06", "Temporadas completas") aparecem para qualquer temporada que eles cobrem.
+
 ## [2.1.0] - 2026-12-13
 
 ### Novidades

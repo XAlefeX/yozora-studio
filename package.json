@@ -1,7 +1,7 @@
 {
   "name": "yozora-anime",
   "private": true,
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Yozora Anime — Catálogo sazonal e cliente BitTorrent P2P nativo em Rust + Tauri v2",
   "type": "module",
   "scripts": {

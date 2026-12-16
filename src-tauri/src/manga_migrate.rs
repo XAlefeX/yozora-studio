@@ -371,6 +371,227 @@ pub fn apply_entry(
     changed
 }
 
+// ---------- fase 2 (16/12): nomes alternativos para os que ficaram no vyvy ----------
+
+/// Lista "A, B, C" → nomes; também pares vizinhos ("A, B") para nomes que têm vírgula.
+/// Ignora marcadores vazios como "Updating".
+pub fn split_name_list(list: &str) -> Vec<String> {
+    let vazio = |s: &str| {
+        let low = s.trim().to_lowercase();
+        low.is_empty() || matches!(low.as_str(), "updating" | "n/a" | "na" | "none" | "unknown" | "tba" | "-")
+    };
+    let parts: Vec<String> = list.split([',', ';']).map(collapse_spaces).collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |n: String| {
+        if !vazio(&n) && !out.contains(&n) {
+            out.push(n);
+        }
+    };
+    for p in &parts {
+        push(p.clone());
+    }
+    for w in parts.windows(2) {
+        if !vazio(&w[0]) && !vazio(&w[1]) {
+            push(format!("{}, {}", w[0], w[1]));
+        }
+    }
+    out
+}
+
+/// Etiquetas entre parênteses que não são nome de obra.
+fn is_tag_word(s: &str) -> bool {
+    matches!(
+        s.trim().to_lowercase().as_str(),
+        "official" | "manhwa" | "manhua" | "manga" | "webtoon" | "reuploaded" | "uncensored" | "censored"
+            | "colored" | "english" | "raw" | "remake" | "novel"
+    )
+}
+
+/// Nomes que um título carrega: ele sem parênteses e cada trecho entre parênteses.
+pub fn names_in_title(title: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let outer = collapse_spaces(&strip_bracket_groups(title));
+    if !outer.is_empty() {
+        out.push(outer);
+    }
+    let mut depth = 0u32;
+    let mut cur = String::new();
+    for c in title.chars() {
+        match c {
+            '(' | '[' | '{' => {
+                if depth > 0 {
+                    cur.push(c);
+                } else {
+                    cur.clear();
+                }
+                depth += 1;
+            }
+            ')' | ']' | '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    let n = collapse_spaces(&cur);
+                    if !n.is_empty() && !is_tag_word(&n) && !out.contains(&n) {
+                        out.push(n);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            _ if depth > 0 => cur.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Nomes alternativos da página da obra no mgeko (`h2.alternative-title`).
+pub fn parse_mgeko_alt_names(html: &str) -> Vec<String> {
+    let doc = Html::parse_document(html);
+    let Ok(sel) = Selector::parse("h2.alternative-title") else {
+        return Vec::new();
+    };
+    doc.select(&sel)
+        .flat_map(|h| split_name_list(&h.text().collect::<Vec<_>>().join(" ")))
+        .collect()
+}
+
+fn collect_alternate_names(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(map) => {
+            let itens: Vec<&str> = match map.get("alternateName") {
+                Some(serde_json::Value::String(s)) => vec![s.as_str()],
+                Some(serde_json::Value::Array(arr)) => arr.iter().filter_map(|x| x.as_str()).collect(),
+                _ => Vec::new(),
+            };
+            for item in itens {
+                for n in split_name_list(item) {
+                    if !out.contains(&n) {
+                        out.push(n);
+                    }
+                }
+            }
+            for child in map.values() {
+                collect_alternate_names(child, out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for x in arr {
+                collect_alternate_names(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Nomes alternativos da página do vyvy (`alternateName` do JSON-LD; texto ou lista).
+pub fn parse_vyvy_alt_names(html: &str) -> Vec<String> {
+    let doc = Html::parse_document(html);
+    let Ok(sel) = Selector::parse(r#"script[type="application/ld+json"]"#) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for script in doc.select(&sel) {
+        let text: String = script.text().collect();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            collect_alternate_names(&v, &mut out);
+        }
+    }
+    out
+}
+
+/// Quantos nomes de `own` têm um igual (comparação estrita) em `other`.
+pub fn count_name_matches(own: &[String], other: &[String]) -> usize {
+    own.iter().filter(|n| titles_match_strict(other, n)).count()
+}
+
+/// Candidato do mgeko com os nomes que ele carrega (título, parênteses e página).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedCandidate {
+    pub hit: SourceHit,
+    pub names: Vec<String>,
+}
+
+/// Decide pelo cruzamento de nomes. Nomes próprios (lista + página do vyvy) valem mais que
+/// os oficiais (AniList/MangaUpdates/MangaDex). Várias obras: fica a que bate mais nomes;
+/// empate → fica no vyvy.
+pub fn decide_by_names(own: &[String], official: &[String], candidates: &[NamedCandidate]) -> MigrationDecision {
+    let mut seen = HashSet::new();
+    let uniq: Vec<&NamedCandidate> = candidates
+        .iter()
+        .filter(|c| c.hit.url.starts_with("http") && seen.insert(c.hit.url.trim_end_matches('/').to_string()))
+        .collect();
+    for names in [own, official] {
+        let scored: Vec<(usize, &NamedCandidate)> = uniq
+            .iter()
+            .map(|c| (count_name_matches(names, &c.names), *c))
+            .filter(|(n, _)| *n > 0)
+            .collect();
+        let Some(best) = scored.iter().map(|(n, _)| *n).max() else {
+            continue;
+        };
+        let top: Vec<&NamedCandidate> = scored.iter().filter(|(n, _)| *n == best).map(|(_, c)| *c).collect();
+        return match top.as_slice() {
+            [one] => MigrationDecision::Migrate {
+                url: one.hit.url.trim_end_matches('/').to_string(),
+                cover_url: one.hit.cover_url.clone(),
+                matched_title: one.hit.title.clone(),
+            },
+            many => MigrationDecision::KeepAmbiguous(
+                many.iter().map(|c| c.hit.url.trim_end_matches('/').to_string()).collect(),
+            ),
+        };
+    }
+    MigrationDecision::KeepNoMatch
+}
+
+/// Consultas para a busca do mgeko (que só acha pelo título principal): para cada nome em
+/// letras latinas, ele inteiro, o maior trecho sem pontuação e as duas últimas palavras.
+pub fn alt_search_queries(names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |q: String| {
+        if out.len() < 6
+            && q.chars().filter(|c| c.is_alphanumeric()).count() >= 6
+            && !out.iter().any(|x| x.eq_ignore_ascii_case(&q))
+        {
+            out.push(q);
+        }
+    };
+    for name in names {
+        let full = collapse_spaces(&strip_bracket_groups(name));
+        let ascii = full.chars().filter(|c| c.is_ascii_alphabetic()).count();
+        let total = full.chars().filter(|c| c.is_alphabetic()).count();
+        if ascii < 3 || ascii * 100 / total.max(1) < 70 {
+            continue;
+        }
+        let words: Vec<&str> = full.split(' ').collect();
+        push(full.clone());
+        if let Some(seg) = longest_plain_segment(&full) {
+            push(seg);
+        }
+        if words.len() >= 4 {
+            push(words[words.len() - 2..].join(" "));
+        }
+    }
+    out
+}
+
+const STOPWORDS: &[&str] = &["the", "of", "and", "a", "an", "to", "in", "is", "my", "i", "for", "with", "after", "from", "return"];
+
+fn key_words(s: &str) -> HashSet<String> {
+    // título inteiro (inclusive o que está entre parênteses), sem acento e pontuação
+    let glued: String = s.chars().filter(|c| !matches!(c, '\'' | '’' | '‘' | '`' | '´')).collect();
+    normalize_search_text(&glued)
+        .split(' ')
+        .filter(|w| w.chars().count() >= 4 && !STOPWORDS.contains(w))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Dois nomes têm pelo menos 2 palavras-chave em comum (vale abrir a página para conferir).
+pub fn shares_key_words(a: &str, b: &str) -> bool {
+    key_words(a).intersection(&key_words(b)).count() >= 2
+}
+
 // ---------- rede (usada só pela migração real) ----------
 
 pub fn http_client() -> Client {
@@ -412,6 +633,130 @@ pub async fn fetch_vyvy_cover(client: &Client, source_url: &str) -> Option<Strin
     }
     let html = fetch_text(client, &url, &format!("{VYVY_BASE}/")).await?;
     extract_og_image(&html).filter(|c| c.to_ascii_lowercase().contains("cover"))
+}
+
+/// Nomes alternativos da página da obra no vyvy. `None` = a página não veio.
+pub async fn fetch_vyvy_alt_names(client: &Client, source_url: &str) -> Option<Vec<String>> {
+    let url = absolute(VYVY_BASE, source_url);
+    if !url.contains("/manga/") {
+        return None;
+    }
+    let html = fetch_text(client, &url, &format!("{VYVY_BASE}/")).await?;
+    Some(parse_vyvy_alt_names(&html))
+}
+
+/// Nomes alternativos da página da obra no mgeko. `None` = a página não veio.
+pub async fn fetch_mgeko_alt_names(client: &Client, url: &str) -> Option<Vec<String>> {
+    let html = fetch_text(client, url, &format!("{MGEKO_BASE}/")).await?;
+    Some(parse_mgeko_alt_names(&html))
+}
+
+fn plain_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    collapse_spaces(
+        &out.replace("&amp;", "&").replace("&#039;", "'").replace("&#39;", "'").replace("&quot;", "\""),
+    )
+}
+
+/// MangaUpdates: título + nomes associados da ÚNICA série cujo nome bate com `own`.
+pub async fn mangaupdates_names(client: &Client, own: &[String], query: &str) -> Vec<String> {
+    let Ok(resp) = client
+        .post("https://api.mangaupdates.com/v1/series/search")
+        .json(&serde_json::json!({ "search": query, "perpage": 10 }))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(v) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    let mut ids: Vec<u64> = Vec::new();
+    for row in v.get("results").and_then(|r| r.as_array()).into_iter().flatten() {
+        if row.pointer("/record/type").and_then(|x| x.as_str()).is_some_and(|k| k.eq_ignore_ascii_case("novel")) {
+            continue;
+        }
+        let names: Vec<String> = [row.pointer("/record/title"), row.get("hit_title")]
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str())
+            .map(plain_text)
+            .collect();
+        if count_name_matches(own, &names) > 0
+            && let Some(id) = row.pointer("/record/series_id").and_then(|x| x.as_u64())
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    let [id] = ids.as_slice() else {
+        return Vec::new();
+    };
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let Ok(resp) = client
+        .get(format!("https://api.mangaupdates.com/v1/series/{id}"))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(d) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = d.get("title").and_then(|x| x.as_str()).map(plain_text).into_iter().collect();
+    for a in d.get("associated").and_then(|x| x.as_array()).into_iter().flatten() {
+        if let Some(t) = a.get("title").and_then(|x| x.as_str()) {
+            out.push(plain_text(t));
+        }
+    }
+    out
+}
+
+/// MangaDex: títulos e títulos alternativos da ÚNICA obra cujo nome bate com `own`.
+pub async fn mangadex_names(client: &Client, own: &[String], query: &str) -> Vec<String> {
+    let enc: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+    let Ok(resp) = client
+        .get(format!("https://api.mangadex.org/manga?limit=10&title={enc}"))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(v) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    let mut matched: Vec<(String, Vec<String>)> = Vec::new();
+    for m in v.get("data").and_then(|d| d.as_array()).into_iter().flatten() {
+        let id = m.get("id").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+        let mut names: Vec<String> = Vec::new();
+        if let Some(obj) = m.pointer("/attributes/title").and_then(|x| x.as_object()) {
+            names.extend(obj.values().filter_map(|x| x.as_str()).map(str::to_string));
+        }
+        for alt in m.pointer("/attributes/altTitles").and_then(|x| x.as_array()).into_iter().flatten() {
+            if let Some(obj) = alt.as_object() {
+                names.extend(obj.values().filter_map(|x| x.as_str()).map(str::to_string));
+            }
+        }
+        if count_name_matches(own, &names) > 0 && !matched.iter().any(|(i, _)| *i == id) {
+            matched.push((id, names));
+        }
+    }
+    match matched.as_slice() {
+        [(_, names)] => names.clone(),
+        _ => Vec::new(),
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -799,6 +1144,110 @@ mod tests {
         assert_eq!(same.updated_at, "2026-12-07T00:00:00Z");
     }
 
+    #[test]
+    fn names_in_title_include_the_part_in_parentheses() {
+        assert_eq!(
+            names_in_title("Fighting Again For A Lifetime (Return of the Youngest Grandmaster)"),
+            s(&["Fighting Again For A Lifetime", "Return of the Youngest Grandmaster"])
+        );
+        assert_eq!(names_in_title("Damn Reincarnation"), s(&["Damn Reincarnation"]));
+    }
+
+    #[test]
+    fn name_list_splits_on_commas_keeps_names_with_commas_and_drops_placeholders() {
+        let names = split_name_list(
+            "Bireomeogeul Hwansaeng, Updating, After Signing In For 30 Days, I Can Annihilate Stars, 빌어먹을 환생",
+        );
+        assert!(names.contains(&"Bireomeogeul Hwansaeng".to_string()), "{names:?}");
+        assert!(names.contains(&"After Signing In For 30 Days, I Can Annihilate Stars".to_string()), "{names:?}");
+        assert!(names.contains(&"빌어먹을 환생".to_string()), "{names:?}");
+        assert!(!names.iter().any(|n| n.eq_ignore_ascii_case("updating")), "{names:?}");
+    }
+
+    #[test]
+    fn reads_alt_names_from_mgeko_and_vyvy_pages() {
+        let mgeko = r#"<h1 itemprop="name" class="novel-title text2row"> Damn Reincarnation </h1> <h2 class="alternative-title text1row"> Bireomeogeul Hwansaeng, My Blasted Reincarnated Life, Updating, 빌어먹을 환생 </h2>"#;
+        let names = parse_mgeko_alt_names(mgeko);
+        assert!(names.contains(&"My Blasted Reincarnated Life".to_string()), "{names:?}");
+        assert!(names.contains(&"빌어먹을 환생".to_string()), "{names:?}");
+        let vyvy = r#"<script type="application/ld+json">{"@type":"Book","name":"Ice Flower Knight","alternateName":"Knight of the Frozen Flower"}</script><script type="application/ld+json">{"@type":"BreadcrumbList"}</script>"#;
+        assert_eq!(parse_vyvy_alt_names(vyvy), s(&["Knight of the Frozen Flower"]));
+        let lista = r#"<script type="application/ld+json">{"alternateName":["윈드브레이커","Windbreaker"]}</script>"#;
+        assert_eq!(parse_vyvy_alt_names(lista), s(&["윈드브레이커", "Windbreaker"]));
+    }
+
+    #[test]
+    fn decide_by_names_uses_own_names_first_then_official_and_breaks_ties() {
+        let cand = |title: &str, slug: &str, extra: &[&str]| {
+            let mut names = names_in_title(title);
+            names.extend(s(extra));
+            NamedCandidate { hit: hit(title, slug), names }
+        };
+        let d = decide_by_names(
+            &s(&["Return of the Youngest Grandmaster"]),
+            &[],
+            &[
+                cand("Fighting Again For A Lifetime (Return of the Youngest Grandmaster)", "fighting-again", &[]),
+                cand("Return of the Youngest Grandmaster's Sword", "other", &[]),
+            ],
+        );
+        assert!(matches!(&d, MigrationDecision::Migrate { url, .. } if url.ends_with("/fighting-again")), "{d:?}");
+
+        let d = decide_by_names(
+            &s(&["Ice Flower Knight", "Knight of the Frozen Flower"]),
+            &[],
+            &[cand("Knight of the Frozen Flower", "frozen", &[])],
+        );
+        assert!(matches!(d, MigrationDecision::Migrate { .. }), "{d:?}");
+
+        let d = decide_by_names(
+            &s(&["Kami no Techigai de Shindara"]),
+            &s(&["Reborn as a Cheat Due to God's Mistake"]),
+            &[cand("Reborn as a Cheat Due to God's Mistake", "reborn", &[])],
+        );
+        assert!(matches!(d, MigrationDecision::Migrate { .. }), "{d:?}");
+
+        let d = decide_by_names(
+            &s(&["Wind Breaker", "윈드브레이커"]),
+            &[],
+            &[
+                cand("Wind Breaker", "wind-breaker-jp", &["ウィンドブレイカー"]),
+                cand("Wind Breaker", "wind-breaker-kr", &["윈드브레이커"]),
+            ],
+        );
+        assert!(matches!(&d, MigrationDecision::Migrate { url, .. } if url.ends_with("/wind-breaker-kr")), "{d:?}");
+
+        let d = decide_by_names(
+            &s(&["God of Martial Arts"]),
+            &[],
+            &[cand("God of Martial Arts", "a", &[]), cand("God of Martial Arts", "b", &[])],
+        );
+        assert!(matches!(d, MigrationDecision::KeepAmbiguous(_)), "{d:?}");
+
+        let d = decide_by_names(
+            &s(&["Solo Leveling"]),
+            &[],
+            &[cand("Solo Leveling: Ragnarok", "rag", &["Na Honjaman Level Up: Ragnarok"])],
+        );
+        assert_eq!(d, MigrationDecision::KeepNoMatch);
+    }
+
+    #[test]
+    fn alt_queries_cover_full_name_segment_and_tail() {
+        let q = alt_search_queries(&s(&[
+            "Return of the Youngest Grandmaster",
+            "神の手違いで死んだら",
+            "After Signing In For 30 Days, I Can Annihilate Stars",
+        ]));
+        assert!(q.contains(&"Return of the Youngest Grandmaster".to_string()), "{q:?}");
+        assert!(q.contains(&"Youngest Grandmaster".to_string()), "{q:?}");
+        assert!(q.contains(&"After Signing In For 30 Days".to_string()), "{q:?}");
+        assert!(!q.iter().any(|x| x.contains('神')), "{q:?}");
+        assert!(q.len() <= 6, "{q:?}");
+        assert!(shares_key_words("Fighting Again For A Lifetime (Return of the Youngest Grandmaster)", "Return of the Youngest Grandmaster"));
+        assert!(!shares_key_words("The Return of the Hero", "Return of the Youngest Grandmaster"));
+    }
+
     /// Migração real da lista (app fechado). Variáveis:
     /// - `YOZORA_MIGRATE_LIBRARY=<user_library.json.gz>` (obrigatória)
     /// - `YOZORA_MIGRATE_DRY=1` só simula: não grava lista nem backup
@@ -1075,6 +1524,302 @@ mod tests {
             kept_amb.len(),
             kept_fail.len(),
             cleared.len(),
+            started.elapsed().as_secs(),
+            report.display()
+        );
+    }
+
+    /// Ritmo por site: espera o intervalo mínimo desde o último pedido àquele site.
+    #[derive(Default)]
+    struct Ritmo(HashMap<&'static str, std::time::Instant>);
+
+    impl Ritmo {
+        async fn esperar(&mut self, site: &'static str, ms: u64) {
+            if let Some(t) = self.0.get(site) {
+                tokio::time::sleep(Duration::from_millis(ms).saturating_sub(t.elapsed())).await;
+            }
+            self.0.insert(site, std::time::Instant::now());
+        }
+    }
+
+    fn app_aberto() -> bool {
+        let tasks = std::process::Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase())
+            .unwrap_or_default();
+        tasks.contains("yozora anime.exe") || tasks.contains("darkmahou-studio.exe")
+    }
+
+    /// Grava a lista com troca atômica — só com o app fechado e a lista igual à lida no início.
+    fn gravar_lista(
+        path: &std::path::Path,
+        original: &[u8],
+        data: &mut crate::user_library::UserLibraryData,
+        now: &str,
+        total_before: usize,
+        backup: &std::path::Path,
+    ) {
+        use crate::user_library::{decode_library_bytes, encode_library_bytes_gz};
+        assert!(!app_aberto(), "o app está aberto: feche e rode de novo (nada foi gravado; backup em {})", backup.display());
+        assert_eq!(std::fs::read(path).expect("reler a lista"), original, "a lista mudou durante a migração: nada foi gravado");
+        data.updated_at = now.to_string();
+        let bytes = encode_library_bytes_gz(data).expect("codificar lista");
+        let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
+        std::fs::write(&tmp, &bytes).expect("gravar temporário");
+        std::fs::rename(&tmp, path).expect("trocar arquivo");
+        let back = decode_library_bytes(&std::fs::read(path).expect("reler")).expect("lista gravada ilegível");
+        assert_eq!(back.entries.len(), total_before);
+    }
+
+    /// Fase 2 (16/12): os que ficaram no vyvy, procurando também pelos nomes alternativos
+    /// (página do vyvy, MangaUpdates, MangaDex, AniList e a página do mgeko).
+    /// Mesmas variáveis da fase 1: YOZORA_MIGRATE_LIBRARY, _DRY, _LIMIT, _REPORT_DIR.
+    #[tokio::test]
+    #[ignore = "migração real (fase 2, nomes alternativos) da lista do usuário"]
+    async fn migrate_remaining_vyvy_by_alt_names() {
+        use crate::user_library::decode_library_bytes;
+        use std::fmt::Write as _;
+        use std::path::PathBuf;
+        use std::time::Instant;
+
+        let Ok(path) = std::env::var("YOZORA_MIGRATE_LIBRARY") else {
+            eprintln!("defina YOZORA_MIGRATE_LIBRARY");
+            return;
+        };
+        let path = PathBuf::from(path);
+        let dry = std::env::var("YOZORA_MIGRATE_DRY").is_ok();
+        let limit: usize = std::env::var("YOZORA_MIGRATE_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(usize::MAX);
+        let report_dir = std::env::var("YOZORA_MIGRATE_REPORT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| path.parent().map(PathBuf::from).unwrap_or_default());
+
+        let raw = std::fs::read(&path).expect("ler a lista");
+        let mut data = decode_library_bytes(&raw).expect("lista ilegível: nada foi gravado");
+        let total_before = data.entries.len();
+        let outside_before: Vec<(String, String)> = data
+            .entries
+            .values()
+            .filter(|e| !is_vyvy(e))
+            .map(|e| (e.entry_key.clone(), format!("{e:?}")))
+            .collect();
+        let local_now = chrono::Local::now();
+        let stamp = local_now.format("%Y-%m-%d_%H%M%S").to_string();
+        let day = local_now.format("%Y-%m-%d").to_string();
+        let backup = PathBuf::from(format!("{}.bak-{stamp}", path.display()));
+        if !dry {
+            std::fs::write(&backup, &raw).expect("gravar backup");
+            assert_eq!(std::fs::read(&backup).expect("ler backup"), raw, "backup diferente do original");
+            eprintln!("backup: {}", backup.display());
+        }
+
+        let mut entries: Vec<LibraryEntry> = data.entries.values().filter(|e| is_vyvy(e)).cloned().collect();
+        entries.sort_by(|a, b| a.entry_key.cmp(&b.entry_key));
+        entries.truncate(limit);
+        let client = http_client();
+        let started = Instant::now();
+        let items: Vec<(String, String, Option<u64>)> =
+            entries.iter().map(|e| (e.entry_key.clone(), e.title.clone(), e.anilist_id)).collect();
+        let lookups = fetch_official(&client, &items).await;
+        eprintln!(
+            "AniList respondeu para {} de {} obras ({} s)",
+            lookups.values().filter(|l| l.ok).count(),
+            items.len(),
+            started.elapsed().as_secs()
+        );
+
+        let mut ritmo = Ritmo::default();
+        let mut cache: HashMap<String, Vec<SourceHit>> = HashMap::new();
+        let mut falhas_mgeko = 0usize;
+        let mut ultimo_gravado = raw.clone();
+        let (mut migrados, mut sem_par, mut ambiguos): (Vec<String>, Vec<String>, Vec<String>) =
+            (Vec::new(), Vec::new(), Vec::new());
+        let mut analisadas = 0usize;
+        for (n, e) in entries.iter().enumerate() {
+            // nomes próprios: lista + página do vyvy
+            let mut own = known_titles(e);
+            ritmo.esperar("vyvy", MGEKO_GAP_MS).await;
+            if let Some(src) = e.source_url.as_deref()
+                && let Some(alt) = fetch_vyvy_alt_names(&client, src).await
+            {
+                for a in alt {
+                    if count_name_matches(std::slice::from_ref(&a), &own) == 0 {
+                        own.push(a);
+                    }
+                }
+            }
+            // nomes oficiais: só de obras únicas cujo nome bate com os próprios
+            let mut official: Vec<String> = Vec::new();
+            if let Some(l) = lookups.get(&e.entry_key) {
+                let hits: Vec<OfficialHit> =
+                    l.all().into_iter().filter(|h| count_name_matches(&own, &h.titles) > 0).collect();
+                let ids: HashSet<u64> = hits.iter().map(|h| h.anilist_id).collect();
+                if ids.len() == 1 {
+                    official.extend(hits[0].titles.clone());
+                }
+            }
+            ritmo.esperar("mangaupdates", 1000).await;
+            official.extend(mangaupdates_names(&client, &own, &e.title).await);
+            ritmo.esperar("mangadex", 400).await;
+            official.extend(mangadex_names(&client, &own, &e.title).await);
+            let mut oficiais: Vec<String> = Vec::new();
+            for o in official {
+                let um = std::slice::from_ref(&o);
+                if count_name_matches(um, &own) == 0 && count_name_matches(um, &oficiais) == 0 {
+                    oficiais.push(o);
+                }
+            }
+
+            // busca no mgeko por todos os nomes
+            let todos: Vec<String> = own.iter().chain(oficiais.iter()).cloned().collect();
+            let mut hits: Vec<SourceHit> = Vec::new();
+            for q in alt_search_queries(&todos) {
+                let chave = q.to_lowercase();
+                let found = match cache.get(&chave) {
+                    Some(f) => f.clone(),
+                    None => {
+                        ritmo.esperar("mgeko", MGEKO_GAP_MS).await;
+                        match search_mgeko(&client, &q).await {
+                            Some(f) => {
+                                cache.insert(chave, f.clone());
+                                f
+                            }
+                            None => {
+                                falhas_mgeko += 1;
+                                Vec::new()
+                            }
+                        }
+                    }
+                };
+                for h in found {
+                    if !hits.iter().any(|x| x.url == h.url) {
+                        hits.push(h);
+                    }
+                }
+                if hits.iter().any(|h| count_name_matches(&own, &names_in_title(&h.title)) > 0) {
+                    break;
+                }
+            }
+
+            // candidatos: nomes do título; abre a página quando precisa desempatar ou procurar
+            let mut cands: Vec<NamedCandidate> =
+                hits.iter().map(|h| NamedCandidate { hit: h.clone(), names: names_in_title(&h.title) }).collect();
+            let no_titulo: Vec<usize> =
+                (0..cands.len()).filter(|&i| count_name_matches(&todos, &cands[i].names) > 0).collect();
+            let abrir: Vec<usize> = match no_titulo.len() {
+                0 => (0..cands.len())
+                    .filter(|&i| todos.iter().any(|nm| shares_key_words(&cands[i].hit.title, nm)))
+                    .collect(),
+                1 => Vec::new(),
+                _ => no_titulo.clone(),
+            };
+            for i in abrir.into_iter().take(6) {
+                ritmo.esperar("mgeko", MGEKO_GAP_MS).await;
+                if let Some(names) = fetch_mgeko_alt_names(&client, &cands[i].hit.url).await {
+                    cands[i].names.extend(names);
+                }
+            }
+
+            let decision = decide_by_names(&own, &oficiais, &cands);
+            let via = match &decision {
+                MigrationDecision::Migrate { url, .. } => {
+                    let names = cands
+                        .iter()
+                        .find(|c| c.hit.url.trim_end_matches('/') == url)
+                        .map(|c| c.names.clone())
+                        .unwrap_or_default();
+                    own.iter()
+                        .find(|nm| titles_match_strict(&names, nm))
+                        .map(|nm| format!("nome próprio «{nm}»"))
+                        .or_else(|| {
+                            oficiais.iter().find(|nm| titles_match_strict(&names, nm)).map(|nm| format!("nome oficial «{nm}»"))
+                        })
+                        .unwrap_or_default()
+                }
+                _ => String::new(),
+            };
+            if (n + 1) % 10 == 0 {
+                eprintln!("... {} de {} obras ({} s)", n + 1, entries.len(), started.elapsed().as_secs());
+            }
+
+            // Aplica já (progresso, listas e status nunca mudam) e grava a cada 20 obras:
+            // se a energia cair, o que já foi feito fica salvo e a próxima rodada pega o resto.
+            let now = chrono::Utc::now().to_rfc3339();
+            let cover = match &decision {
+                MigrationDecision::Migrate { cover_url, .. }
+                    if !e.cover_url.contains("anilist.co") && cover_url.starts_with("http") =>
+                {
+                    CoverDecision::Source(cover_url.clone())
+                }
+                _ => CoverDecision::Keep,
+            };
+            let entry = data.entries.get_mut(&e.entry_key).expect("entrada existe");
+            apply_entry(entry, &decision, &cover, false, &now);
+            match &decision {
+                MigrationDecision::Migrate { url, matched_title, .. } => {
+                    migrados.push(format!("- **{}** → [{matched_title}]({url}) · por {via}", e.title))
+                }
+                MigrationDecision::KeepAmbiguous(urls) => ambiguos.push(format!("- **{}** · {}", e.title, urls.join(" | "))),
+                _ => sem_par.push(format!("- **{}**", e.title)),
+            }
+            analisadas += 1;
+            if !dry && (analisadas.is_multiple_of(20) || analisadas == entries.len()) {
+                assert_eq!(data.entries.len(), total_before);
+                for (key, dbg) in &outside_before {
+                    assert_eq!(&format!("{:?}", data.entries[key]), dbg, "entrada fora do vyvy mudou: {key}");
+                }
+                gravar_lista(&path, &ultimo_gravado, &mut data, &now, total_before, &backup);
+                ultimo_gravado = std::fs::read(&path).expect("reler a lista");
+                eprintln!("... gravado na lista: {analisadas} de {} obras", entries.len());
+            }
+        }
+        eprintln!("mgeko: {} buscas diferentes, {falhas_mgeko} sem resposta", cache.len());
+        assert_eq!(data.entries.len(), total_before);
+        for (key, dbg) in &outside_before {
+            assert_eq!(&format!("{:?}", data.entries[key]), dbg, "entrada fora do vyvy mudou: {key}");
+        }
+
+        let mut md = String::new();
+        let sim = if dry { " — SIMULAÇÃO (nada foi gravado)" } else { "" };
+        let _ = writeln!(md, "# Migração vyvy → mgeko pelos nomes alternativos ({day}){sim}\n");
+        let _ = writeln!(md, "Lista: `{}`  ", path.display());
+        if !dry {
+            let _ = writeln!(md, "Backup: `{}`  ", backup.display());
+        }
+        let _ = writeln!(md, "\n| | Obras |\n|---|---|");
+        let _ = writeln!(md, "| Analisadas (estavam no vyvy) | {analisadas} |");
+        let _ = writeln!(md, "| Passaram para o mgeko | {} |", migrados.len());
+        let _ = writeln!(md, "| Ficaram no vyvy: nenhum nome bateu no mgeko | {} |", sem_par.len());
+        let _ = writeln!(md, "| Ficaram no vyvy: mais de uma obra com o mesmo nome | {} |", ambiguos.len());
+        for (title, lines) in [
+            ("Passaram para o mgeko", &migrados),
+            ("Ficaram no vyvy: mais de uma obra com o mesmo nome", &ambiguos),
+            ("Ficaram no vyvy: nenhum nome bateu no mgeko", &sem_par),
+        ] {
+            if !lines.is_empty() {
+                let _ = writeln!(md, "\n## {title}\n\n{}", lines.join("\n"));
+            }
+        }
+        if !dry {
+            let _ = writeln!(
+                md,
+                "\n## Para desfazer\n\nFeche o app e copie `{}` por cima de `{}`.",
+                backup.display(),
+                path.display()
+            );
+        }
+        std::fs::create_dir_all(&report_dir).expect("pasta do relatório");
+        let report = report_dir.join(format!("migracao_mgeko_nomes_{day}{}.md", if dry { "_simulacao" } else { "" }));
+        std::fs::write(&report, md).expect("gravar relatório");
+        eprintln!(
+            "RESUMO analisadas={} migrados={} sem_par={} ambiguos={} tempo={}s relatorio={}",
+            analisadas,
+            migrados.len(),
+            sem_par.len(),
+            ambiguos.len(),
             started.elapsed().as_secs(),
             report.display()
         );
